@@ -1090,6 +1090,48 @@ pub trait Deps: Send + Sync {
         Ok(parsed.joined)
     }
 
+    /// Reads the current state events of `room_id` as `user_id`, a user in
+    /// this application service's namespace. BabaCom uses this for the room's
+    /// create and power-level events.
+    async fn room_state(
+        &self,
+        cs_api_url: &CsApiUrl,
+        room_id: &str,
+        user_id: &str,
+        as_token: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let mut endpoint = url::Url::parse(cs_api_url.as_str())
+            .map_err(|e| format!("invalid client-server API URL: {e}"))?;
+        endpoint
+            .path_segments_mut()
+            .map_err(|_| "invalid client-server API URL: cannot be a base".to_string())?
+            .pop_if_empty()
+            .extend(["_matrix", "client", "v3", "rooms", room_id, "state"]);
+        endpoint.query_pairs_mut().append_pair("user_id", user_id);
+
+        let resp = http_client(self.skip_verify_tls())
+            .get(endpoint.clone())
+            .bearer_auth(as_token)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| {
+                let msg = error_chain(&e);
+                debug!(url = %endpoint, err = %msg, "room_state");
+                format!("failed to read room state: {msg}")
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "failed to read room state: http status code {}",
+                status.as_u16()
+            ));
+        }
+        resp.json()
+            .await
+            .map_err(|e| format!("failed to parse room state: {e}"))
+    }
+
     /// Triggers a ping round-trip to ensure the service and the homeserver
     /// can reach each other.
     async fn trigger_appservice_ping(

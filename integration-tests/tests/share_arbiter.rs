@@ -398,6 +398,143 @@ async fn a_rejoin_with_stale_screen_rights_is_stripped() {
 }
 
 #[tokio::test]
+async fn a_room_admin_can_take_over_after_the_old_share_is_revoked() {
+    let hs = FakeHomeserver::new().await;
+    let alice = hs.new_user("alice");
+    let bob = hs.new_user("bob");
+    let sfu = FakeSfu::new().await;
+    let svc = start(&hs, &sfu, true).await;
+    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let alice_identity = join(&svc, &sfu, &hs, &alice).await;
+    let bob_identity = join(&svc, &sfu, &hs, &bob).await;
+    hs.set_room_admin(ROOM_ID, &bob.user_id);
+    let alice_request = share_request(&hs, &alice);
+    let bob_request = share_request(&hs, &bob);
+    expect_state(
+        post(&svc, "/babacom/share/claim", &alice_request).await,
+        "held",
+    );
+
+    // The busy answer tells Bob that he may take over.
+    let (status, body) = post(&svc, "/babacom/share/claim", &bob_request).await;
+    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_BUSY");
+    let busy: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(busy["io.babacom.can_take_over"], json!(true));
+    let state_read = hs.room_state_requests().pop().expect("power levels read");
+    assert_eq!(state_read.room_id, ROOM_ID);
+    assert_eq!(state_read.user_id, bob.user_id);
+    assert_eq!(
+        state_read.authorization,
+        format!("Bearer {APP_SERVICE_AS_TOKEN}")
+    );
+
+    expect_state(
+        post(&svc, "/babacom/share/takeover", &bob_request).await,
+        "held",
+    );
+    let permission = |identity: &str| sfu.participant_info(&room, identity).unwrap().permission;
+    assert_eq!(permission(&alice_identity), Some(base_permission()));
+    let mut granted = base_permission();
+    granted.can_publish_sources.extend([
+        TrackSource::ScreenShare as i32,
+        TrackSource::ScreenShareAudio as i32,
+    ]);
+    assert_eq!(permission(&bob_identity), Some(granted.clone()));
+
+    // Alice's client releases the share it lost; Bob keeps his.
+    let (status, body) = post(&svc, "/babacom/share/release", &alice_request).await;
+    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_STALE");
+    assert_eq!(permission(&bob_identity), Some(granted));
+    let mut alice_again = alice_request;
+    alice_again["attempt_id"] = json!("alice-2");
+    let (status, body) = post(&svc, "/babacom/share/claim", &alice_again).await;
+    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_BUSY");
+    let busy: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(busy["io.babacom.can_take_over"], json!(false));
+}
+
+#[tokio::test]
+async fn only_room_admins_can_take_over() {
+    let hs = FakeHomeserver::new().await;
+    let alice = hs.new_user("alice");
+    let bob = hs.new_user("bob");
+    let sfu = FakeSfu::new().await;
+    let svc = start(&hs, &sfu, true).await;
+    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let alice_identity = join(&svc, &sfu, &hs, &alice).await;
+    let bob_identity = join(&svc, &sfu, &hs, &bob).await;
+    // Admin in another room only.
+    hs.set_room_admin("!other:example.com", &bob.user_id);
+    expect_state(
+        post(&svc, "/babacom/share/claim", &share_request(&hs, &alice)).await,
+        "held",
+    );
+
+    let (status, body) = post(&svc, "/babacom/share/takeover", &share_request(&hs, &bob)).await;
+    expect_matrix_error(status, &body, 403, "IO.BABACOM.TAKEOVER_FORBIDDEN");
+    let alice_sources = sfu
+        .participant_info(&room, &alice_identity)
+        .unwrap()
+        .permission
+        .unwrap()
+        .can_publish_sources;
+    assert!(alice_sources.contains(&(TrackSource::ScreenShare as i32)));
+    assert_eq!(
+        sfu.participant_info(&room, &bob_identity)
+            .unwrap()
+            .permission,
+        Some(base_permission())
+    );
+
+    // A member of the room is still required.
+    hs.set_room_admin(ROOM_ID, &bob.user_id);
+    hs.set_not_joined(ROOM_ID, &bob.user_id);
+    let (status, body) = post(&svc, "/babacom/share/takeover", &share_request(&hs, &bob)).await;
+    expect_matrix_error(status, &body, 403, "M_FORBIDDEN");
+}
+
+#[tokio::test]
+async fn a_takeover_waits_for_the_old_screen_audio_to_stop() {
+    let hs = FakeHomeserver::new().await;
+    let alice = hs.new_user("alice");
+    let bob = hs.new_user("bob");
+    let sfu = FakeSfu::new().await;
+    let svc = start(&hs, &sfu, true).await;
+    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let alice_identity = join(&svc, &sfu, &hs, &alice).await;
+    let bob_identity = join(&svc, &sfu, &hs, &bob).await;
+    hs.set_room_admin(ROOM_ID, &bob.user_id);
+    let bob_request = share_request(&hs, &bob);
+    expect_state(
+        post(&svc, "/babacom/share/claim", &share_request(&hs, &alice)).await,
+        "held",
+    );
+    let mut alice_participant = sfu.participant_info(&room, &alice_identity).unwrap();
+    alice_participant.tracks.push(TrackInfo {
+        source: TrackSource::ScreenShareAudio as i32,
+        ..Default::default()
+    });
+    sfu.set_participant_info(&room, alice_participant);
+
+    let (status, body) = post(&svc, "/babacom/share/takeover", &bob_request).await;
+    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_UNKNOWN");
+    assert_eq!(
+        sfu.participant_info(&room, &bob_identity)
+            .unwrap()
+            .permission,
+        Some(base_permission())
+    );
+
+    let mut alice_participant = sfu.participant_info(&room, &alice_identity).unwrap();
+    alice_participant.tracks.clear();
+    sfu.set_participant_info(&room, alice_participant);
+    expect_state(
+        post(&svc, "/babacom/share/takeover", &bob_request).await,
+        "held",
+    );
+}
+
+#[tokio::test]
 async fn share_routes_are_absent_when_disabled() {
     let hs = FakeHomeserver::new().await;
     let alice = hs.new_user("alice");
@@ -407,4 +544,5 @@ async fn share_routes_are_absent_when_disabled() {
 
     assert_eq!(post(&svc, "/babacom/share/claim", &request).await.0, 404);
     assert_eq!(post(&svc, "/babacom/share/release", &request).await.0, 404);
+    assert_eq!(post(&svc, "/babacom/share/takeover", &request).await.0, 404);
 }

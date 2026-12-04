@@ -12,7 +12,7 @@ use std::time::Duration;
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::helper::{RoomServiceClient, RoomServiceError};
 
@@ -167,7 +167,13 @@ impl ShareArbiter {
                 };
                 return Err(ShareError::Unknown);
             }
-            *lease = Lease::held_by(&other.identity);
+            // Keep the holder's attempt when the cache already knows it, so
+            // that a takeover can retire exactly that attempt.
+            if lease.identity() != Some(other.identity.as_str())
+                || matches!(*lease, Lease::Unknown { .. })
+            {
+                *lease = Lease::held_by(&other.identity);
+            }
             return Err(if requester.is_some() {
                 ShareError::Busy
             } else {
@@ -181,6 +187,121 @@ impl ShareArbiter {
             Lease::Free
         };
         let requester = requester.ok_or(ShareError::NotInCall)?;
+        self.grant(room, identity, attempt, requester, lease).await
+    }
+
+    /// Moves the share to `identity` for a room admin: revokes every other
+    /// sharer, waits until their screen video and audio are gone, then grants.
+    /// The caller has checked the requester's Matrix power level.
+    ///
+    /// Returns the identities whose shares were ended. If a revocation cannot
+    /// be confirmed, the lease becomes `Unknown` for that participant and
+    /// nothing is granted; the admin may retry.
+    pub(crate) async fn take_over(
+        &self,
+        room: &str,
+        identity: &str,
+        attempt: &str,
+    ) -> Result<Vec<String>, ShareError> {
+        let room_state = self.room_state(room);
+        let mut state = room_state.lock().await;
+        if state.is_closed(identity, attempt) {
+            return Err(ShareError::Stale);
+        }
+        let previous_lease = state.lease.clone();
+        if let Lease::Held {
+            identity: holder,
+            attempt: Some(previous),
+        } = &previous_lease
+            && holder == identity
+            && previous != attempt
+        {
+            state.close(identity, previous);
+        }
+        let participants = self.list(room, identity, &mut state.lease).await?;
+        let Some(requester) = participants
+            .iter()
+            .find(|participant| participant.identity == identity)
+        else {
+            return Err(ShareError::NotInCall);
+        };
+
+        let mut revoked = Vec::new();
+        for other in participants.iter().filter(|participant| {
+            participant.identity != identity && has_screen_activity(participant)
+        }) {
+            state.lease = Lease::Unknown {
+                identity: other.identity.clone(),
+            };
+            let Some(permission) = other.permission.as_ref() else {
+                return Err(ShareError::Unknown);
+            };
+            let deadline = Instant::now() + self.revoke_timeout;
+            match self
+                .update_permission(
+                    room,
+                    &other.identity,
+                    without_screen_sources(permission),
+                    deadline,
+                )
+                .await
+            {
+                Ok(()) | Err(ShareError::NotInCall) => {}
+                Err(err) => return Err(err),
+            }
+            match timeout_at(deadline, self.confirm_revocation(room, &other.identity)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(room, identity = other.identity, %err,
+                        "Share arbiter: error confirming takeover revocation");
+                    return Err(ShareError::SfuUnavailable);
+                }
+                Err(_) => {
+                    warn!(
+                        room,
+                        identity = other.identity,
+                        "Share arbiter: takeover revocation could not be confirmed"
+                    );
+                    return Err(ShareError::Unknown);
+                }
+            }
+            // The replaced holder's own release for this attempt is now stale.
+            if let Lease::Held {
+                identity: holder,
+                attempt: Some(previous),
+            } = &previous_lease
+                && *holder == other.identity
+            {
+                state.close(holder, previous);
+            }
+            info!(
+                room,
+                identity,
+                previous = other.identity,
+                "Share arbiter: a room admin took over the screen share"
+            );
+            revoked.push(other.identity.clone());
+        }
+
+        state.lease = if has_screen_activity(requester) {
+            Lease::held_by(identity)
+        } else {
+            Lease::Free
+        };
+        self.grant(room, identity, attempt, requester, &mut state.lease)
+            .await?;
+        Ok(revoked)
+    }
+
+    /// Adds screen sources to `requester` and confirms them by readback.
+    async fn grant(
+        &self,
+        room: &str,
+        identity: &str,
+        attempt: &str,
+        requester: &ParticipantInfo,
+        lease: &mut Lease,
+    ) -> Result<(), ShareError> {
         let mut permission = requester.permission.clone().ok_or_else(|| {
             *lease = Lease::Unknown {
                 identity: identity.to_owned(),
@@ -237,6 +358,12 @@ impl ShareArbiter {
     ) -> Result<(), ShareError> {
         let room_state = self.room_state(room);
         let mut state = room_state.lock().await;
+        // An attempt that an admin took over, or that this participant already
+        // released, has nothing left to end unless the participant is still
+        // the (possibly unconfirmed) holder and is retrying.
+        if state.is_closed(identity, attempt) && state.lease.identity() != Some(identity) {
+            return Err(ShareError::Stale);
+        }
         // Closing first means a claim for this attempt that is still in flight
         // will be refused when it gets the lock.
         state.close(identity, attempt);
@@ -266,6 +393,13 @@ impl ShareArbiter {
                     identity: holder.clone(),
                 }
             }
+            // Keep the other holder's attempt when the cache already knows it.
+            (
+                Some(other),
+                Lease::Held {
+                    identity: holder, ..
+                },
+            ) if *holder == other.identity => lease.clone(),
             (Some(other), _) => Lease::held_by(&other.identity),
         };
 
@@ -483,6 +617,57 @@ impl ShareArbiter {
             }
         }
     }
+}
+
+/// The power-level event key a room can set to choose who may take over a
+/// screen share. Without it, the level needed to change power levels applies,
+/// i.e. room admins.
+pub(crate) const TAKEOVER_EVENT: &str = "io.babacom.screen_share.takeover";
+
+/// Whether `user_id` may take over another member's screen share, judged from
+/// the room's current state events (as returned by `/rooms/{roomId}/state`).
+///
+/// Room creators count as admins in room versions that give them unlimited
+/// power (v12 and later). Otherwise the member's power level must reach the
+/// level for [`TAKEOVER_EVENT`], falling back to that of `m.room.power_levels`.
+pub(crate) fn may_take_over_share(state: &[serde_json::Value], user_id: &str) -> bool {
+    let state_event = |event_type: &str| {
+        state
+            .iter()
+            .find(|event| event["type"] == event_type && event["state_key"].as_str() == Some(""))
+    };
+    let Some(create) = state_event("m.room.create") else {
+        return false;
+    };
+    let is_creator = create["sender"] == user_id
+        || create["content"]["additional_creators"]
+            .as_array()
+            .is_some_and(|creators| creators.iter().any(|creator| creator == user_id));
+    let creators_are_privileged = create["content"]["room_version"]
+        .as_str()
+        .and_then(|version| version.parse::<u32>().ok())
+        .is_some_and(|version| version >= 12);
+    if is_creator && creators_are_privileged {
+        return true;
+    }
+    let Some(power_levels) = state_event("m.room.power_levels") else {
+        // Without a power-level event only the creator has power.
+        return is_creator;
+    };
+    let content = &power_levels["content"];
+    let level = |value: &serde_json::Value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    };
+    let user_level = level(&content["users"][user_id])
+        .or_else(|| level(&content["users_default"]))
+        .unwrap_or(0);
+    let required = level(&content["events"][TAKEOVER_EVENT])
+        .or_else(|| level(&content["events"]["m.room.power_levels"]))
+        .or_else(|| level(&content["state_default"]))
+        .unwrap_or(50);
+    user_level >= required
 }
 
 fn has_screen_activity(participant: &ParticipantInfo) -> bool {
@@ -793,6 +978,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_takeover_revokes_the_holder_before_granting() {
+        let (sfu, arbiter) = setup();
+        assert_eq!(arbiter.claim(ROOM, ALICE, A1).await, Ok(()));
+        assert_eq!(
+            arbiter.take_over(ROOM, BOB, B1).await,
+            Ok(vec![ALICE.to_owned()])
+        );
+        assert_eq!(sfu.sources(ALICE), call_sources());
+        assert_eq!(sfu.sources(BOB), share_sources());
+        assert_eq!(
+            lease(&arbiter).await,
+            Lease::Held {
+                identity: BOB.into(),
+                attempt: Some(B1.into())
+            }
+        );
+        // Alice's client releases the attempt it lost; that must not touch Bob.
+        assert_eq!(
+            arbiter.release(ROOM, ALICE, A1).await,
+            Err(ShareError::Stale)
+        );
+        assert_eq!(sfu.sources(BOB), share_sources());
+        assert_eq!(arbiter.claim(ROOM, ALICE, A2).await, Err(ShareError::Busy));
+        assert_eq!(arbiter.release(ROOM, BOB, B1).await, Ok(()));
+        assert_eq!(arbiter.claim(ROOM, ALICE, A2).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_claim_keeps_the_holders_attempt_for_a_takeover() {
+        let (_, arbiter) = setup();
+        assert_eq!(arbiter.claim(ROOM, ALICE, A1).await, Ok(()));
+        assert_eq!(arbiter.claim(ROOM, BOB, B1).await, Err(ShareError::Busy));
+        assert_eq!(
+            lease(&arbiter).await,
+            Lease::Held {
+                identity: ALICE.into(),
+                attempt: Some(A1.into())
+            }
+        );
+        assert_eq!(
+            arbiter.take_over(ROOM, BOB, "bob-2").await,
+            Ok(vec![ALICE.to_owned()])
+        );
+        assert_eq!(
+            arbiter.release(ROOM, ALICE, A1).await,
+            Err(ShareError::Stale)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_takeover_grants_nothing_while_the_old_share_is_still_forwarded() {
+        let (sfu, arbiter) = setup();
+        assert_eq!(arbiter.claim(ROOM, ALICE, A1).await, Ok(()));
+        sfu.set_screen_track(ALICE, Some(TrackSource::ScreenShareAudio));
+        assert_eq!(
+            arbiter.take_over(ROOM, BOB, B1).await,
+            Err(ShareError::Unknown)
+        );
+        assert_eq!(sfu.sources(BOB), call_sources());
+        assert_eq!(
+            lease(&arbiter).await,
+            Lease::Unknown {
+                identity: ALICE.into()
+            }
+        );
+        assert_eq!(arbiter.claim(ROOM, BOB, B1).await, Err(ShareError::Unknown));
+        // Once the SFU has dropped the track, the admin can retry. Alice's
+        // rights were already removed, so there is nobody left to revoke.
+        sfu.set_screen_track(ALICE, None);
+        assert_eq!(arbiter.take_over(ROOM, BOB, B1).await, Ok(vec![]));
+        assert_eq!(sfu.sources(ALICE), call_sources());
+        assert_eq!(sfu.sources(BOB), share_sources());
+    }
+
+    #[tokio::test]
+    async fn a_takeover_without_a_sharer_is_a_plain_claim() {
+        let (sfu, arbiter) = setup();
+        assert_eq!(arbiter.take_over(ROOM, BOB, B1).await, Ok(vec![]));
+        assert_eq!(sfu.sources(BOB), share_sources());
+        assert_eq!(sfu.sources(ALICE), call_sources());
+    }
+
+    #[tokio::test]
+    async fn a_takeover_needs_the_admin_in_the_call_and_a_live_attempt() {
+        let (sfu, arbiter) = setup();
+        assert_eq!(arbiter.claim(ROOM, ALICE, A1).await, Ok(()));
+        assert_eq!(
+            arbiter.take_over(ROOM, "carol", "carol-1").await,
+            Err(ShareError::NotInCall)
+        );
+        assert_eq!(sfu.sources(ALICE), share_sources());
+        // Bob cancels before confirming the takeover.
+        assert_eq!(arbiter.release(ROOM, BOB, B1).await, Err(ShareError::Busy));
+        assert_eq!(
+            arbiter.take_over(ROOM, BOB, B1).await,
+            Err(ShareError::Stale)
+        );
+        assert_eq!(sfu.sources(ALICE), share_sources());
+    }
+
+    #[tokio::test]
     async fn an_old_release_does_not_end_a_newer_attempt() {
         let (sfu, arbiter) = setup();
         assert_eq!(arbiter.claim(ROOM, ALICE, A1).await, Ok(()));
@@ -982,5 +1268,85 @@ mod tests {
         assert_eq!(arbiter.claim(ROOM, BOB, B1).await, Err(ShareError::Unknown));
         sfu.set_screen_track(ALICE, None);
         assert_eq!(arbiter.claim(ROOM, BOB, B1).await, Ok(()));
+    }
+
+    fn room_state(
+        version: &str,
+        power_levels: Option<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        let mut state = vec![serde_json::json!({
+            "type": "m.room.create",
+            "state_key": "",
+            "sender": "@creator:example.org",
+            "content": { "room_version": version, "additional_creators": ["@cocreator:example.org"] },
+        })];
+        if let Some(content) = power_levels {
+            state.push(serde_json::json!({
+                "type": "m.room.power_levels",
+                "state_key": "",
+                "sender": "@creator:example.org",
+                "content": content,
+            }));
+        }
+        state
+    }
+
+    #[test]
+    fn room_admins_may_take_over() {
+        let state = room_state(
+            "10",
+            Some(serde_json::json!({
+                "users": { "@admin:example.org": 100, "@mod:example.org": "50" },
+                "events": { "m.room.power_levels": 100 },
+            })),
+        );
+        assert!(may_take_over_share(&state, "@admin:example.org"));
+        assert!(!may_take_over_share(&state, "@mod:example.org"));
+        assert!(!may_take_over_share(&state, "@member:example.org"));
+        // A demoted creator in an old room version has no extra power.
+        assert!(!may_take_over_share(&state, "@creator:example.org"));
+    }
+
+    #[test]
+    fn rooms_can_choose_the_takeover_level() {
+        let state = room_state(
+            "10",
+            Some(serde_json::json!({
+                "users": { "@mod:example.org": 50 },
+                "users_default": 0,
+                "events": { "m.room.power_levels": 100, "io.babacom.screen_share.takeover": 50 },
+            })),
+        );
+        assert!(may_take_over_share(&state, "@mod:example.org"));
+        assert!(!may_take_over_share(&state, "@member:example.org"));
+    }
+
+    #[test]
+    fn the_power_level_fallbacks_follow_the_spec() {
+        // No events entry: state_default, which itself defaults to 50.
+        let state = room_state("10", Some(serde_json::json!({ "users_default": 50 })));
+        assert!(may_take_over_share(&state, "@member:example.org"));
+        let state = room_state(
+            "10",
+            Some(serde_json::json!({ "state_default": 51, "users_default": 50 })),
+        );
+        assert!(!may_take_over_share(&state, "@member:example.org"));
+        // No power-level event at all: only the creator.
+        let state = room_state("10", None);
+        assert!(may_take_over_share(&state, "@creator:example.org"));
+        assert!(!may_take_over_share(&state, "@member:example.org"));
+        // No create event: nobody.
+        assert!(!may_take_over_share(&[], "@creator:example.org"));
+    }
+
+    #[test]
+    fn creators_are_admins_from_room_version_12() {
+        let state = room_state(
+            "12",
+            Some(serde_json::json!({ "events": { "m.room.power_levels": 100 } })),
+        );
+        assert!(may_take_over_share(&state, "@creator:example.org"));
+        assert!(may_take_over_share(&state, "@cocreator:example.org"));
+        assert!(!may_take_over_share(&state, "@member:example.org"));
     }
 }
