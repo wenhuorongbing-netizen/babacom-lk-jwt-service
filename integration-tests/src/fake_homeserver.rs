@@ -14,6 +14,15 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use serde_json::json;
 
+/// BabaCom: a request to `/rooms/{room_id}/state`.
+#[derive(Clone, Debug)]
+pub struct RoomStateRequest {
+    pub authorization: String,
+    pub room_id: String,
+    /// The user the application service acted as.
+    pub user_id: String,
+}
+
 /// A request to the MSC4502 /is_joined endpoint.
 #[derive(Clone, Debug)]
 pub struct IsJoinedRequest {
@@ -91,6 +100,13 @@ struct HsState {
     /// The recorded /is_joined requests.
     is_joined_requests: Vec<IsJoinedRequest>,
 
+    /// BabaCom: room admins (power level 100) per room, served through
+    /// `/rooms/{room_id}/state`. Everyone else has the default level 0.
+    room_admins: HashMap<String, HashSet<String>>,
+
+    /// BabaCom: the recorded `/rooms/{room_id}/state` requests.
+    room_state_requests: Vec<RoomStateRequest>,
+
     /// The recorded /fed_proxy requests.
     fed_proxy_requests: Vec<FedProxyRequest>,
 
@@ -111,6 +127,8 @@ impl Default for HsState {
             delay_look_ups: Vec::new(),
             not_joined: HashSet::new(),
             is_joined_requests: Vec::new(),
+            room_admins: HashMap::new(),
+            room_state_requests: Vec::new(),
             fed_proxy_requests: Vec::new(),
             fed_proxy_response: (
                 200,
@@ -178,6 +196,10 @@ impl FakeHomeserver {
             .route(
                 "/_matrix/client/unstable/io.element.msc4502/rooms/{room_id}/is_joined",
                 get(handle_is_joined),
+            )
+            .route(
+                "/_matrix/client/v3/rooms/{room_id}/state",
+                get(handle_room_state),
             )
             .route(
                 "/_matrix/client/unstable/io.element.msc4512/appservice/fed_proxy",
@@ -265,6 +287,22 @@ impl FakeHomeserver {
             .unwrap()
             .not_joined
             .insert((room_id.to_owned(), mxid.to_owned()));
+    }
+
+    /// BabaCom: gives `mxid` power level 100 (room admin) in `room_id`.
+    pub fn set_room_admin(&self, room_id: &str, mxid: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .room_admins
+            .entry(room_id.to_owned())
+            .or_default()
+            .insert(mxid.to_owned());
+    }
+
+    /// BabaCom: the recorded `/rooms/{room_id}/state` requests.
+    pub fn room_state_requests(&self) -> Vec<RoomStateRequest> {
+        self.state.lock().unwrap().room_state_requests.clone()
     }
 
     /// The recorded /is_joined requests.
@@ -417,6 +455,54 @@ async fn handle_is_joined(
 
     let joined = !state.not_joined.contains(&(room_id, mxid));
     Json(json!({ "joined": joined }))
+}
+
+/// BabaCom: handler for `/rooms/{room_id}/state`, read by an application
+/// service acting as `user_id`. Serves a room-version-10 room whose power
+/// levels make the configured admins level 100.
+async fn handle_room_state(
+    State(state): State<Arc<Mutex<HsState>>>,
+    Path(room_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let mut state = state.lock().unwrap();
+    state.room_state_requests.push(RoomStateRequest {
+        authorization,
+        room_id: room_id.clone(),
+        user_id: query.get("user_id").cloned().unwrap_or_default(),
+    });
+    let users: serde_json::Map<String, serde_json::Value> = state
+        .room_admins
+        .get(&room_id)
+        .into_iter()
+        .flatten()
+        .map(|mxid| (mxid.clone(), json!(100)))
+        .collect();
+    Json(json!([
+        {
+            "type": "m.room.create",
+            "state_key": "",
+            "sender": "@creator:example.org",
+            "content": { "room_version": "10" },
+        },
+        {
+            "type": "m.room.power_levels",
+            "state_key": "",
+            "sender": "@creator:example.org",
+            "content": {
+                "users": users,
+                "users_default": 0,
+                "events": { "m.room.power_levels": 100 },
+                "state_default": 50,
+            },
+        },
+    ]))
 }
 
 /// Handler for /fed_proxy requests (MSC4512).

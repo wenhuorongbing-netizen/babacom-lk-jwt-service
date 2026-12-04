@@ -44,7 +44,7 @@ use crate::requests::{
     GetTokenCsRequest, GetTokenCsResponse, GetTokenSsRequest, GetTokenSsResponse, LegacySfuRequest,
     MatrixErrorBody, MatrixErrorResponse, OpenIdTokenType, SfuRequest, SfuResponse,
 };
-use crate::share_arbiter::{ShareArbiter, ShareError};
+use crate::share_arbiter::{ShareArbiter, ShareError, may_take_over_share};
 use crate::store::{Store, StoredJob};
 
 /// Mints the LiveKit join JWT for a (room, identity) pair.
@@ -972,6 +972,51 @@ impl Handler {
         .await
     }
 
+    /// BabaCom: whether `matrix_id`, a joined member, may take over another
+    /// member's screen share in `room_id` (see [`may_take_over_share`]). The
+    /// homeserver stays the authority: the room's current power levels are
+    /// read through the application service on every request.
+    async fn may_take_over_share(
+        &self,
+        matrix_id: &str,
+        room_id: &str,
+    ) -> Result<bool, MatrixErrorResponse> {
+        let unavailable = || MatrixErrorResponse {
+            status: 502,
+            errcode: "M_UNKNOWN".into(),
+            err: "Unable to verify room power levels".into(),
+        };
+        let hs_server_name = &self.app_service_config.hs_server_name;
+        let cs_api_url = self
+            .deps
+            .resolve_cs_api_url(
+                hs_server_name,
+                &self.cs_api_url_overrides,
+                Some(&self.cs_api_url_cache),
+            )
+            .await
+            .map_err(|err| {
+                error!(matrix_id, room = %room_id, err = %err,
+                    "Handler: could not resolve the homeserver to read power levels");
+                unavailable()
+            })?;
+        let state = self
+            .deps
+            .room_state(
+                &cs_api_url,
+                room_id,
+                matrix_id,
+                &self.app_service_config.as_token,
+            )
+            .await
+            .map_err(|err| {
+                error!(matrix_id, room = %room_id, err = %err,
+                    "Handler: error reading room power levels");
+                unavailable()
+            })?;
+        Ok(may_take_over_share(&state, matrix_id))
+    }
+
     /// Deprecated: serves the pre-Matrix-2.0 /sfu/get endpoint. Remove once
     /// all in-the-wild clients have migrated to /get_token.
     pub(crate) async fn process_legacy_sfu_request(
@@ -1428,7 +1473,8 @@ impl Handler {
         if self.share_arbiter.get().is_some() {
             router = router
                 .route("/babacom/share/claim", any(handle_share_claim))
-                .route("/babacom/share/release", any(handle_share_release));
+                .route("/babacom/share/release", any(handle_share_release))
+                .route("/babacom/share/takeover", any(handle_share_takeover));
         }
 
         if self.app_service_config.is_set_up() {
@@ -1591,7 +1637,12 @@ const MAX_SHARE_ATTEMPT_ID_LEN: usize = 128;
 enum ShareAction {
     Claim,
     Release,
+    /// A room admin replaces the current sharer.
+    TakeOver,
 }
+
+/// Set on a busy claim's error body: whether the requester may take over.
+const CAN_TAKE_OVER_FIELD: &str = "io.babacom.can_take_over";
 
 fn matrix_error_for_share(error: ShareError) -> MatrixErrorResponse {
     let (status, errcode, message) = match error {
@@ -1635,6 +1686,10 @@ async fn handle_share_claim(State(handler): State<Arc<Handler>>, req: Request) -
 
 async fn handle_share_release(State(handler): State<Arc<Handler>>, req: Request) -> Response {
     handle_share(&handler, req, ShareAction::Release).await
+}
+
+async fn handle_share_takeover(State(handler): State<Arc<Handler>>, req: Request) -> Response {
+    handle_share(&handler, req, ShareAction::TakeOver).await
 }
 
 async fn handle_share(handler: &Handler, req: Request, action: ShareAction) -> Response {
@@ -1706,6 +1761,22 @@ async fn handle_share(handler: &Handler, req: Request, action: ShareAction) -> R
             ));
         }
     };
+    if matches!(action, ShareAction::TakeOver) {
+        match handler
+            .may_take_over_share(&matrix_id, &request.room_id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return apply_cors_json(matrix_error_response(
+                    403,
+                    "IO.BABACOM.TAKEOVER_FORBIDDEN",
+                    "Only room admins can take over a screen share",
+                ));
+            }
+            Err(err) => return apply_cors_json(matrix_error_into_response(&err)),
+        }
+    }
     let arbiter = Arc::clone(handler.share_arbiter.get().expect("share route is enabled"));
     // Keep the room operation running if the HTTP client disconnects while
     // LiveKit is processing a permission change.
@@ -1720,6 +1791,10 @@ async fn handle_share(handler: &Handler, req: Request, action: ShareAction) -> R
                 .release(&room.0, &identity.0, &attempt)
                 .await
                 .map(|()| "free"),
+            ShareAction::TakeOver => arbiter
+                .take_over(&room.0, &identity.0, &attempt)
+                .await
+                .map(|_| "held"),
         }
     })
     .await
@@ -1729,6 +1804,18 @@ async fn handle_share(handler: &Handler, req: Request, action: ShareAction) -> R
     });
     apply_cors_json(match result {
         Ok(state) => Json(serde_json::json!({ "state": state })).into_response(),
+        // Tell a refused claimant whether it may take over, so the client
+        // offers that only to room admins. The takeover route checks again.
+        Err(ShareError::Busy) if matches!(action, ShareAction::Claim) => {
+            let error = matrix_error_for_share(ShareError::Busy);
+            let can_take_over = handler
+                .may_take_over_share(&matrix_id, &request.room_id)
+                .await
+                .unwrap_or(false);
+            let mut body = serde_json::json!({ "errcode": error.errcode, "error": error.err });
+            body[CAN_TAKE_OVER_FIELD] = can_take_over.into();
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
         Err(err) => matrix_error_into_response(&matrix_error_for_share(err)),
     })
 }
