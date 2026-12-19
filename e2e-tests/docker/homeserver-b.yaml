@@ -27,8 +27,9 @@ listeners:
 
 tls_certificate_path: "/config/tls.crt"
 tls_private_key_path: "/config/tls.key"
-# The federation TLS certs are self-signed dev certs.
-federation_verify_certificates: false
+# The federation TLS certs are issued by a private test CA (./certs/ca.crt).
+federation_custom_ca_list:
+  - /config/ca.crt
 # No need for a notary. The two homeservers fetch each other's signing keys
 # directly.
 trusted_key_servers: []
@@ -59,6 +60,8 @@ enable_registration_without_verification: true
 rc_registration:
   per_second: 1000
   burst_count: 1000
+# Let the test suite register guest users via /register?kind=guest.
+allow_guest_access: true
 
 experimental_features:
   # Enable membership look-up via /is_joined.

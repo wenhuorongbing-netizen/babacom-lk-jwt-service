@@ -2,7 +2,7 @@ networks:
   e2e:
 
 x-synapse-build: &synapse-build
-  image: matrixdotorg/synapse:develop
+  image: matrixdotorg/synapse:v1.166.0
 
 x-jwt-service-build: &jwt-service-build
   image: lk-jwt-e2e-jwt-service:latest
@@ -24,6 +24,7 @@ services:
       - ./app-service-a.yaml:/config/app-service-a.yaml:ro
       - ./certs/synapse-a.e2e.test.crt:/config/tls.crt:ro
       - ./certs/synapse-a.e2e.test.key:/config/tls.key:ro
+      - ./certs/ca.crt:/config/ca.crt:ro
     ports:
       - "18008:8008"
     networks:
@@ -43,6 +44,7 @@ services:
       - ./app-service-b.yaml:/config/app-service-b.yaml:ro
       - ./certs/synapse-b.e2e.test.crt:/config/tls.crt:ro
       - ./certs/synapse-b.e2e.test.key:/config/tls.key:ro
+      - ./certs/ca.crt:/config/ca.crt:ro
     ports:
       - "18009:8008"
     networks:
@@ -51,7 +53,7 @@ services:
           - synapse-b.e2e.test
 
   livekit-a:
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:v1.13.11
     hostname: livekit-a
     command: --config /etc/livekit.yaml
     volumes:
@@ -62,7 +64,7 @@ services:
       - e2e
 
   livekit-b:
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:v1.13.11
     hostname: livekit-b
     command: --config /etc/livekit.yaml
     volumes:
@@ -75,20 +77,23 @@ services:
   jwt-service-a:
     <<: *jwt-service-build
     hostname: jwt-service-a
+    # LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS is left at its default so that
+    # remote publishing is switched off for everyone.
     environment:
       - LIVEKIT_URL=ws://livekit-a:7880
       - LIVEKIT_KEY=e2e_livekit_key_a
       - LIVEKIT_SECRET=e2e_livekit_secret_a_0123456789ab
-      - LIVEKIT_FULL_ACCESS_HOMESERVERS=synapse-a.e2e.test
       - LIVEKIT_AS_REGISTRATION_FILE=/etc/lk-jwt-service/app-service-a.yaml
       - LIVEKIT_HS_SERVER_NAME=synapse-a.e2e.test
-      # The standalone endpoints verify OpenID tokens against the
-      # homeserver's federation API, which serves the self-signed
-      # certificate from ./certs.
-      - LIVEKIT_INSECURE_SKIP_VERIFY_TLS=YES_I_KNOW_WHAT_I_AM_DOING
+      # The legacy endpoints verify OpenID tokens against the
+      # homeservers' federation API, which serves certificates issued by
+      # the private CA from ./certs. This stack trusts that CA through
+      # SSL_CERT_FILE.
+      - SSL_CERT_FILE=/etc/lk-jwt-service/ca.crt
       - LIVEKIT_CS_API_URL_OVERRIDES=synapse-a.e2e.test=http://synapse-a:8008,synapse-b.e2e.test=http://synapse-b:8008
     volumes:
       - ./app-service-a.yaml:/etc/lk-jwt-service/app-service-a.yaml:ro
+      - ./certs/ca.crt:/etc/lk-jwt-service/ca.crt:ro
     ports:
       - "18080:8080"
     depends_on:
@@ -104,14 +109,13 @@ services:
       - LIVEKIT_URL=ws://livekit-b:7880
       - LIVEKIT_KEY=e2e_livekit_key_b
       - LIVEKIT_SECRET=e2e_livekit_secret_b_0123456789ab
-      # A second full-access homeserver: this service's homeserver cannot
-      # verify room membership on the standalone endpoints.
-      - LIVEKIT_FULL_ACCESS_HOMESERVERS=synapse-b.e2e.test,synapse-a.e2e.test
+      # Remote publishing switched on for everyone.
+      - LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS=*
       - LIVEKIT_AS_REGISTRATION_FILE=/etc/lk-jwt-service/app-service-b.yaml
       - LIVEKIT_HS_SERVER_NAME=synapse-b.e2e.test
-      # The standalone endpoints verify OpenID tokens against the
-      # homeserver's federation API, which serves the self-signed
-      # certificate from ./certs.
+      # The legacy endpoints verify OpenID tokens against the
+      # homeservers' federation API, which serves certificates issued by
+      # the private CA from ./certs. This stack skips verification.
       - LIVEKIT_INSECURE_SKIP_VERIFY_TLS=YES_I_KNOW_WHAT_I_AM_DOING
       - LIVEKIT_CS_API_URL_OVERRIDES=synapse-b.e2e.test=http://synapse-b:8008,synapse-a.e2e.test=http://synapse-a:8008
     volumes:

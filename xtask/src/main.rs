@@ -5,10 +5,6 @@
 
 //! Workspace automation, invoked through the `cargo xtask` alias defined in
 //! `.cargo/config.toml`.
-//!
-//! It exists for the end-to-end suite: bringing its Docker Compose stack up
-//! costs minutes, so the tests don't do it themselves. This task can bring the
-//! stack up once, run e2e tests against it and tear the stack down.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -54,6 +50,20 @@ USAGE:
 
     cargo xtask e2e-down
             Tear the stack down.
+
+    cargo xtask e2e-certs
+            Regenerate the test CA and the homeservers' TLS certificates in
+            e2e-tests/docker/certs.
+
+    cargo xtask sbom <target>...
+            Scan each target with syft and verifies that it contains a valid
+            SBOM. A target is anything syft can scan, typically one of our
+            binaries, e.g.
+
+                cargo xtask sbom target/release/lk-jwt-service \\
+                    target/release/healthcheck
+
+            Needs syft (https://github.com/anchore/syft) on the PATH.
 ";
 
 fn main() -> ExitCode {
@@ -77,6 +87,8 @@ fn main() -> ExitCode {
             dump_logs();
         }),
         "e2e-down" => stack_down(),
+        "e2e-certs" => generate_certs(),
+        "sbom" => sbom_task(args),
         other => Err(format!("unknown task `{other}`\n\n{HELP}")),
     };
 
@@ -94,7 +106,7 @@ fn main() -> ExitCode {
 }
 
 /// Runs the end-to-end suite against a single, shared stack.
-fn e2e_task(args: std::iter::Skip<std::env::Args>) -> Result<(), String> {
+fn e2e_task(args: impl Iterator<Item = String>) -> Result<(), String> {
     // Everything up to `--` is ours, everything after it is `cargo test`'s.
     let mut keep = false;
     let mut logs = false;
@@ -215,6 +227,62 @@ fn stack_down() -> Result<(), String> {
     let started = Instant::now();
     compose(&["down", "-v"])?;
     log!("stack torn down in {}", format_duration(started.elapsed()));
+    Ok(())
+}
+
+/// The server names the homeservers' TLS certificates are issued for.
+const HOMESERVER_NAMES: [&str; 2] = ["synapse-a.e2e.test", "synapse-b.e2e.test"];
+
+/// Regenerates the test CA and one TLS certificate per homeserver, replacing
+/// the files in `e2e-tests/docker/certs`.
+///
+/// The CA's private key is never written out, so the CA and all certificates
+/// are always replaced together.
+fn generate_certs() -> Result<(), String> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose, date_time_ymd,
+    };
+
+    let dir = docker_dir().join("certs");
+    let write = |name: String, contents: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, contents)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        log!("wrote {}", path.display());
+        Ok::<(), String>(())
+    };
+    let failed = |e: rcgen::Error| format!("failed to generate certificates: {e}");
+    // The certificates are test fixtures, so they effectively never expire.
+    let validity = (date_time_ymd(2026, 1, 1), date_time_ymd(2126, 1, 1));
+
+    let ca_key = KeyPair::generate().map_err(failed)?;
+    let mut ca = CertificateParams::new(Vec::<String>::new()).map_err(failed)?;
+    ca.distinguished_name
+        .push(DnType::CommonName, "lk-jwt-service e2e test CA");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    (ca.not_before, ca.not_after) = validity;
+    write(
+        "ca.crt".into(),
+        ca.self_signed(&ca_key).map_err(failed)?.pem(),
+    )?;
+    let issuer = Issuer::new(ca, ca_key);
+
+    for name in HOMESERVER_NAMES {
+        let key = KeyPair::generate().map_err(failed)?;
+        let mut params = CertificateParams::new(vec![name.to_owned()]).map_err(failed)?;
+        params.distinguished_name.push(DnType::CommonName, name);
+        // rustls rejects server certificates that are marked as a CA.
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        (params.not_before, params.not_after) = validity;
+        let cert = params.signed_by(&key, &issuer).map_err(failed)?;
+        write(format!("{name}.crt"), cert.pem())?;
+        write(format!("{name}.key"), key.serialize_pem())?;
+    }
     Ok(())
 }
 
@@ -499,6 +567,129 @@ fn compose_cli() -> &'static ComposeCli {
 
         ComposeCli { program, args }
     })
+}
+
+// ── SBOM checks ──────────────────────────────────────────────────────────────
+
+/// A crate that both of our binaries depend on. It's a direct dependency, so
+/// Cargo.lock only holds a single version of it.
+const SBOM_CANARY: &str = "tokio";
+
+/// Checks that a scanner finds [`SBOM_CANARY`] in each of the given targets,
+/// in the version that Cargo.lock pins.
+fn sbom_task(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let targets: Vec<String> = args.collect();
+    if targets.is_empty() {
+        return Err(format!("`sbom` needs at least one target\n\n{HELP}"));
+    }
+
+    let canary_version = locked_version(SBOM_CANARY)?;
+    log!("expecting {SBOM_CANARY} {canary_version} in every target, as pinned by Cargo.lock");
+
+    let mut failures = Vec::new();
+    for target in &targets {
+        if let Err(e) = check_sbom(target, &canary_version) {
+            log!("  ✗ {e}");
+            failures.push(target.as_str());
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "no usable SBOM for {} of {} targets: {}",
+            failures.len(),
+            targets.len(),
+            failures.join(", ")
+        ))
+    }
+}
+
+/// The version of the given crate in the workspace's Cargo.lock. Fails if
+/// the lockfile holds several versions of it.
+fn locked_version(krate: &str) -> Result<String, String> {
+    let path = repo_root().join("Cargo.lock");
+    let lockfile = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+
+    // Cargo writes each package's `version` line right after its `name` line.
+    let name_line = format!("name = \"{krate}\"");
+    let mut versions = Vec::new();
+    let mut lines = lockfile.lines();
+    while let Some(line) = lines.next() {
+        if line != name_line {
+            continue;
+        }
+        let version = lines
+            .next()
+            .and_then(|l| l.strip_prefix("version = \""))
+            .and_then(|l| l.strip_suffix('"'))
+            .ok_or_else(|| format!("no version follows {krate}'s name in Cargo.lock"))?;
+        versions.push(version.to_owned());
+    }
+
+    match versions.as_slice() {
+        [version] => Ok(version.clone()),
+        [] => Err(format!("{krate} isn't in Cargo.lock")),
+        several => Err(format!(
+            "Cargo.lock holds several versions of {krate} ({}), pick another canary",
+            several.join(", ")
+        )),
+    }
+}
+
+/// Scans one target with syft and fails unless it finds [`SBOM_CANARY`] in
+/// it, in the given version.
+fn check_sbom(target: &str, canary_version: &str) -> Result<(), String> {
+    log!("scanning {target}");
+    log!("$ syft scan {target} --output syft-json --quiet");
+    let output = Command::new("syft")
+        .args(["scan", target, "--output", "syft-json", "--quiet"])
+        .current_dir(repo_root()) // Run from the root so that relative paths work.
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit()) // Pass through to forward errors from syft.
+        .output()
+        .map_err(|e| format!("failed to run syft, is it installed? {e}"))?;
+    if !output.status.success() {
+        return Err(format!("syft failed on {target} ({})", output.status));
+    }
+
+    let sbom: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("syft's output for {target} isn't valid JSON: {e}"))?;
+    let packages = sbom
+        .get("artifacts")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| format!("syft's output for {target} has no `artifacts` array"))?;
+
+    if packages.is_empty() {
+        return Err(format!("syft found no packages in {target}"));
+    }
+
+    log!("  {} packages found in {target}", packages.len());
+    let mut canary_versions = Vec::new();
+    for package in packages {
+        let field = |name| package.get(name).and_then(|v| v.as_str()).unwrap_or("?");
+        let (name, version) = (field("name"), field("version"));
+        log!("      {name} {version}");
+        if name == SBOM_CANARY {
+            canary_versions.push(version);
+        }
+    }
+
+    if canary_versions.is_empty() {
+        return Err(format!(
+            "{SBOM_CANARY} isn't among the packages syft found in {target}"
+        ));
+    }
+    if canary_versions.iter().any(|v| *v != canary_version) {
+        return Err(format!(
+            "{target} has {SBOM_CANARY} {}, but Cargo.lock pins {canary_version}",
+            canary_versions.join(" and ")
+        ));
+    }
+    log!("  ✓ {target} has {SBOM_CANARY} {canary_version}");
+    Ok(())
 }
 
 // ── Odds and ends ────────────────────────────────────────────────────────────

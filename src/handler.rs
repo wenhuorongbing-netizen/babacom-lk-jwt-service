@@ -33,14 +33,17 @@ use crate::delayed_event_manager::{
 #[cfg(feature = "appservice-ping-trigger")]
 use crate::helper::new_unique_id;
 use crate::helper::{
-    CsApiUrl, CsApiUrlCache, Deps, FederationTokenError, GET_TOKEN_SS_PATH, JoinedSubject,
-    LiveKitAuth, LiveKitIdentity, LiveKitRoomAlias, UniqueId, legacy_livekit_identity_for,
-    livekit_identity_for, livekit_room_alias_for, matrix_server_name,
+    CS_API_URL_CACHE_MAX_ENTRIES, CsApiUrl, CsApiUrlCache, Deps, FederationTokenError,
+    JoinedSubject, LiveKitAuth, LiveKitIdentity, LiveKitRoomAlias, M_CALL_ROOM_SLOT_ID, UniqueId,
+    legacy_livekit_identity_for, livekit_identity_for, livekit_room_alias_for,
+    map_to_stable_m_call_slot_id, matrix_server_name,
 };
 #[cfg(feature = "appservice-ping-trigger")]
 use crate::requests::AppservicePingTriggerRequest;
 use crate::requests::{
+    DELEGATE_DELAYED_LEAVE_CS_PATH, DELEGATE_DELAYED_LEAVE_CS_UNSTABLE_PATH,
     DelegateDelayedLeaveCsRequest, DelegateDelayedLeaveRequest, DelegateDelayedLeaveResponse,
+    GET_TOKEN_CS_PATH, GET_TOKEN_CS_UNSTABLE_PATH, GET_TOKEN_SS_PATH, GET_TOKEN_SS_UNSTABLE_PATH,
     GetTokenCsRequest, GetTokenCsResponse, GetTokenSsRequest, GetTokenSsResponse, LegacySfuRequest,
     MatrixErrorBody, MatrixErrorResponse, OpenIdTokenType, SfuRequest, SfuResponse,
 };
@@ -54,14 +57,17 @@ pub fn get_join_token(
     room: &LiveKitRoomAlias,
     identity: &LiveKitIdentity,
     can_publish: bool,
+    can_update_own_metadata: bool,
     share_arbiter_enabled: bool,
 ) -> Result<String, String> {
     let mut grants = VideoGrants {
         room_join: true,
         room_create: false,
-        can_publish,
-        can_subscribe: true,
-        can_update_own_metadata: true,
+        can_publish: Some(can_publish),
+        // Set explicitly since LiveKit falls back to canPublish when unset.
+        can_publish_data: Some(can_publish),
+        can_subscribe: Some(true),
+        can_update_own_metadata: Some(can_update_own_metadata),
         hidden: false,
         room: room.0.clone(),
         ..Default::default()
@@ -87,6 +93,27 @@ const USER_ID_HEADER: &str = "X-Matrix-User-Identifier";
 /// The header the homeserver sets to the pre-authenticated server name of
 /// the origin of a proxied federation request.
 const ORIGIN_HEADER: &str = "X-Matrix-Origin";
+
+/// The `error` of every 403 M_FORBIDDEN from the membership and origin checks.
+/// MSC4195 forbids revealing whether a particular user or room exists, so the
+/// specific reason, such as which party isn't joined to the room, is only
+/// logged.
+const FORBIDDEN_MSG: &str = "Access to this room is not permitted";
+
+/// A 403 M_FORBIDDEN carrying [`FORBIDDEN_MSG`].
+fn forbidden() -> MatrixErrorResponse {
+    MatrixErrorResponse {
+        status: 403,
+        errcode: "M_FORBIDDEN".into(),
+        err: FORBIDDEN_MSG.into(),
+    }
+}
+
+/// Whether `server_name` is in `list`, where a list of just `*` matches any
+/// server.
+fn server_list_contains(list: &[String], server_name: &str) -> bool {
+    list == ["*"] || list.iter().any(|s| s == server_name)
+}
 
 /// Returns 401 M_UNAUTHORIZED with `err` if `header` (e.g. the caller's mxid
 /// or origin server name) is empty.
@@ -161,12 +188,10 @@ pub(crate) enum AddJobError {
 pub struct Handler {
     cancel: CancellationToken,
     pub(crate) livekit_auth: LiveKitAuth,
-    full_access_homeservers: Vec<String>,
     /// Configuration options used for running as an application service.
     app_service_config: AppServiceConfig,
-    /// Whether the standalone endpoints verify room membership through the
-    /// homeserver.
-    verifies_legacy_membership: bool,
+    /// Whether issued tokens grant the canUpdateOwnMetadata permission.
+    can_update_own_metadata: bool,
     /// The period between room-worker sanity checks. Zero disables the sanity
     /// check.
     sanity_check_interval: Duration,
@@ -187,10 +212,11 @@ pub struct Handler {
 }
 
 impl Handler {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         lk_auth: LiveKitAuth,
-        full_access_homeservers: Vec<String>,
         app_service_config: AppServiceConfig,
+        can_update_own_metadata: bool,
         sanity_check_interval: Duration,
         cs_api_url_overrides: HashMap<String, CsApiUrl>,
         store: Option<Arc<dyn Store>>,
@@ -198,8 +224,8 @@ impl Handler {
     ) -> Arc<Self> {
         let (handler, receivers) = Self::new_without_loop(
             lk_auth,
-            full_access_homeservers,
             app_service_config,
+            can_update_own_metadata,
             sanity_check_interval,
             cs_api_url_overrides,
             store,
@@ -212,10 +238,11 @@ impl Handler {
 
     /// Constructs a Handler without starting its actor loop, handing the
     /// loop's receiving ends to the caller.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_without_loop(
         lk_auth: LiveKitAuth,
-        full_access_homeservers: Vec<String>,
         app_service_config: AppServiceConfig,
+        can_update_own_metadata: bool,
         sanity_check_interval: Duration,
         cs_api_url_overrides: HashMap<String, CsApiUrl>,
         store: Option<Arc<dyn Store>>,
@@ -228,22 +255,16 @@ impl Handler {
         let (loop_done_tx, _) = watch::channel(false);
         let (recovery_done_tx, _) = watch::channel(false);
 
-        // On the legacy endpoints, membership can only be verified where the
-        // configured homeserver is in every room this SFU hosts a session for,
-        // which holds exactly when its users are the only ones who can create
-        // LiveKit rooms.
-        let verifies_legacy_membership = app_service_config.is_set_up()
-            && full_access_homeservers == [app_service_config.hs_server_name.as_str()];
-
         let handler = Arc::new(Self {
             cancel: CancellationToken::new(),
             livekit_auth: lk_auth,
-            full_access_homeservers,
             app_service_config,
-            verifies_legacy_membership,
+            can_update_own_metadata,
             sanity_check_interval,
             cs_api_url_overrides: Arc::new(cs_api_url_overrides),
-            cs_api_url_cache: Arc::new(CsApiUrlCache::new()),
+            cs_api_url_cache: Arc::new(CsApiUrlCache::with_max_entries(
+                CS_API_URL_CACHE_MAX_ENTRIES,
+            )),
             store,
             deps,
             share_arbiter: OnceLock::new(),
@@ -394,6 +415,35 @@ impl Handler {
                             if let Err(err) = store.delete_job(&key).await {
                                 error!(key = ?key, err = %err,
                                     "Handler: failed to delete expired stored job");
+                            }
+                            continue;
+                        }
+
+                        // Jobs without an owner stem from previous versions that could
+                        // run without being an application service. Their delayed events
+                        // can't be managed without asserting the owner's identity, so we
+                        // delete them from the store.
+                        if stored_job.params.owner_user_id.is_empty() {
+                            warn!(room = %key.room, lk_id = %key.identity,
+                                "Handler: discarding stored job without an owner");
+                            if let Err(err) = store.delete_job(&key).await {
+                                error!(key = ?key, err = %err,
+                                    "Handler: failed to delete stored job without an owner");
+                            }
+                            continue;
+                        }
+
+                        // Jobs of another homeserver stem from a previous
+                        // configuration. The AS token must not be sent to a
+                        // homeserver other than the configured one, so delete
+                        // them from the store.
+                        if stored_job.params.server_name != self.app_service_config.hs_server_name {
+                            warn!(room = %key.room, lk_id = %key.identity,
+                                server_name = %stored_job.params.server_name,
+                                "Handler: discarding stored job of another homeserver");
+                            if let Err(err) = store.delete_job(&key).await {
+                                error!(key = ?key, err = %err,
+                                    "Handler: failed to delete stored job of another homeserver");
                             }
                             continue;
                         }
@@ -689,32 +739,18 @@ impl Handler {
         }
     }
 
-    pub(crate) fn is_full_access_user(&self, matrix_server_name: &str) -> bool {
-        // Grant full access if wildcard '*' is present as the only entry
-        if self.full_access_homeservers.len() == 1 && self.full_access_homeservers[0] == "*" {
-            return true;
-        }
-
-        // Check if the matrix_server_name is in the list of full-access
-        // homeservers
-        self.full_access_homeservers
-            .iter()
-            .any(|s| s == matrix_server_name)
+    /// Whether users of `matrix_server_name` are local ones.
+    pub(crate) fn is_local_user(&self, matrix_server_name: &str) -> bool {
+        matrix_server_name == self.app_service_config.hs_server_name
     }
 
-    /// The owner to record on a delayed-event job for an OpenID-verified
-    /// `matrix_id` from `matrix_server_name`, for identity assertion on the
-    /// job's MSC4140 management calls. Empty, leaving those calls
-    /// unauthenticated, unless this service runs as the application service
-    /// of `matrix_server_name`: it holds no credential for other homeservers.
-    fn owner_user_id_for(&self, matrix_server_name: &str, matrix_id: &str) -> String {
-        if self.app_service_config.is_set_up()
-            && matrix_server_name == self.app_service_config.hs_server_name
-        {
-            matrix_id.to_owned()
-        } else {
-            String::new()
-        }
+    /// Whether users of `origin` may publish on the SFU when their token
+    /// request is relayed over federation.
+    pub(crate) fn may_publish_remotely(&self, origin: &str) -> bool {
+        server_list_contains(
+            &self.app_service_config.remote_can_publish_homeservers,
+            origin,
+        )
     }
 
     async fn verify_openid_token(
@@ -826,6 +862,7 @@ impl Handler {
             lk_room_alias,
             lk_identity,
             can_publish,
+            self.can_update_own_metadata,
             self.share_arbiter.get().is_some(),
         )
         .map_err(|err| {
@@ -876,14 +913,14 @@ impl Handler {
         Ok(())
     }
 
-    /// Returns 403 M_FORBIDDEN with `forbidden_msg` if `subject` isn't joined
-    /// to `room_id`, or 502 M_UNKNOWN if membership can't be verified.
+    /// Returns 403 M_FORBIDDEN if `subject` isn't joined to `room_id`, or 502
+    /// M_UNKNOWN if membership can't be verified. The 403 carries the generic
+    /// [`FORBIDDEN_MSG`] so that it doesn't reveal whose membership failed.
     async fn require_joined(
         &self,
         cs_api_url: &CsApiUrl,
         room_id: &str,
         subject: JoinedSubject<'_>,
-        forbidden_msg: &str,
     ) -> Result<(), MatrixErrorResponse> {
         let is_joined = self
             .deps
@@ -904,41 +941,14 @@ impl Handler {
                 }
             })?;
         if !is_joined {
-            return Err(MatrixErrorResponse {
-                status: 403,
-                errcode: "M_FORBIDDEN".into(),
-                err: forbidden_msg.into(),
-            });
+            info!(%subject, room = %room_id, "Handler: not joined to the room");
+            return Err(forbidden());
         }
         Ok(())
     }
 
-    /// Whether the standalone endpoints verify room membership through the
-    /// homeserver.
-    ///
-    /// True if we are running as an application service and the configured
-    /// home server is the only full-access server.
-    pub fn verifies_legacy_membership(&self) -> bool {
-        self.verifies_legacy_membership
-    }
-
-    /// Verifies that `matrix_id` is joined to `room_id` on the standalone endpoints.
-    ///
-    /// Does nothing if the service isn't configured to perform this check
-    /// (see [`Handler::verifies_legacy_membership`]).
+    /// Verifies that `matrix_id` is joined to `room_id` on the legacy endpoints.
     async fn enforce_legacy_membership(
-        &self,
-        matrix_id: &str,
-        room_id: &str,
-    ) -> Result<(), MatrixErrorResponse> {
-        // Ensure we are actually configured to run this check.
-        if !self.verifies_legacy_membership {
-            return Ok(());
-        }
-        self.verify_room_membership(matrix_id, room_id).await
-    }
-
-    async fn verify_room_membership(
         &self,
         matrix_id: &str,
         room_id: &str,
@@ -963,13 +973,8 @@ impl Handler {
                     err: "Unable to verify room membership".into(),
                 }
             })?;
-        self.require_joined(
-            &cs_api_url,
-            room_id,
-            JoinedSubject::User(matrix_id),
-            "The requesting user is not a member of the room",
-        )
-        .await
+        self.require_joined(&cs_api_url, room_id, JoinedSubject::User(matrix_id))
+            .await
     }
 
     /// BabaCom: whether `matrix_id`, a joined member, may take over another
@@ -1025,46 +1030,35 @@ impl Handler {
     ) -> Result<SfuResponse, MatrixErrorResponse> {
         let matrix_id = self.verify_openid_token(&req.openid_token, "").await?;
 
-        let is_full_access_user = self.is_full_access_user(&req.openid_token.matrix_server_name);
+        let is_local_user = self.is_local_user(&req.openid_token.matrix_server_name);
         let delayed_event_delegation_requested = !req.delay_id.is_empty();
 
-        if delayed_event_delegation_requested && !is_full_access_user {
+        if delayed_event_delegation_requested && !is_local_user {
             return Err(MatrixErrorResponse {
                 status: 400,
                 errcode: "M_BAD_JSON".into(),
-                err: "Delegation of delayed events is only supported for full access users".into(),
+                err: "Delegation of delayed events is only supported for local users".into(),
             });
         }
 
-        debug!(matrix_id = %matrix_id,
-            access = if is_full_access_user { "full" } else { "restricted" },
+        debug!(matrix_id = %matrix_id, is_local = %is_local_user,
             "Handler: got Matrix user info");
 
         self.enforce_legacy_membership(&matrix_id, &req.room)
             .await?;
 
         let lk_identity = LiveKitIdentity(format!("{matrix_id}:{}", req.device_id));
-        let slot_id = "m.call#ROOM";
+        let slot_id = M_CALL_ROOM_SLOT_ID;
         let lk_room_alias = livekit_room_alias_for(&req.room, slot_id);
 
         let token = self.get_join_token_or_internal_error(
             &lk_room_alias,
             &lk_identity,
             &matrix_id,
-            is_full_access_user,
+            is_local_user,
         )?;
 
-        if is_full_access_user {
-            // If delegation is requested, verify that we can resolve the
-            // Client-Server API and fail the request otherwise. We do this
-            // before creating the LiveKit room so that we don't produce
-            // lingering rooms in the error case.
-            if delayed_event_delegation_requested {
-                self.resolve_cs_api_url_or_bad_request(&req.openid_token.matrix_server_name)
-                    .await?;
-            }
-
-            // Now create the LiveKit room.
+        if is_local_user {
             self.create_livekit_room_or_internal_error(&lk_room_alias, &matrix_id, &lk_identity)
                 .await?;
 
@@ -1078,8 +1072,7 @@ impl Handler {
                     delay_timeout: Duration::from_millis(req.delay_timeout.max(0) as u64),
                     livekit_room: lk_room_alias.clone(),
                     livekit_identity: lk_identity.clone(),
-                    owner_user_id: self
-                        .owner_user_id_for(&req.openid_token.matrix_server_name, &matrix_id),
+                    owner_user_id: matrix_id.clone(),
                 })
                 .await
                 .map_err(matrix_error_for_add_job)?;
@@ -1087,7 +1080,7 @@ impl Handler {
         }
 
         info!(matrix_id = %matrix_id, claimed_device_id = %req.device_id,
-            access = if is_full_access_user { "full" } else { "restricted" },
+            is_local = %is_local_user,
             matrix_room = %req.room, lk_id = %lk_identity, room = %lk_room_alias,
             "Handler: generated Legacy SFU access token");
 
@@ -1105,19 +1098,18 @@ impl Handler {
             .verify_openid_token(&req.openid_token, &req.member.claimed_user_id)
             .await?;
 
-        let is_full_access_user = self.is_full_access_user(&req.openid_token.matrix_server_name);
+        let is_local_user = self.is_local_user(&req.openid_token.matrix_server_name);
         let delayed_event_delegation_requested = !req.delay_id.is_empty();
 
-        if delayed_event_delegation_requested && !is_full_access_user {
+        if delayed_event_delegation_requested && !is_local_user {
             return Err(MatrixErrorResponse {
                 status: 400,
                 errcode: "M_BAD_JSON".into(),
-                err: "Delegation of delayed events is only supported for full access users".into(),
+                err: "Delegation of delayed events is only supported for local users".into(),
             });
         }
 
-        debug!(matrix_id = %matrix_id,
-            access = if is_full_access_user { "full" } else { "restricted" },
+        debug!(matrix_id = %matrix_id, is_local = %is_local_user,
             "Handler: got Matrix user info");
 
         self.enforce_legacy_membership(&matrix_id, &req.room_id)
@@ -1125,26 +1117,17 @@ impl Handler {
 
         let lk_identity =
             legacy_livekit_identity_for(&matrix_id, &req.member.claimed_device_id, &req.member.id);
-        let lk_room_alias = livekit_room_alias_for(&req.room_id, &req.slot_id);
+        let lk_room_alias =
+            livekit_room_alias_for(&req.room_id, map_to_stable_m_call_slot_id(&req.slot_id));
 
         let token = self.get_join_token_or_internal_error(
             &lk_room_alias,
             &lk_identity,
             &matrix_id,
-            is_full_access_user,
+            is_local_user,
         )?;
 
-        if is_full_access_user {
-            // If delegation is requested, verify that we can resolve the
-            // Client-Server API and fail the request otherwise. We do this
-            // before creating the LiveKit room so that we don't produce
-            // lingering rooms in the error case.
-            if delayed_event_delegation_requested {
-                self.resolve_cs_api_url_or_bad_request(&req.openid_token.matrix_server_name)
-                    .await?;
-            }
-
-            // Now create the LiveKit room.
+        if is_local_user {
             self.create_livekit_room_or_internal_error(&lk_room_alias, &matrix_id, &lk_identity)
                 .await?;
 
@@ -1158,8 +1141,7 @@ impl Handler {
                     delay_timeout: Duration::from_millis(req.delay_timeout.max(0) as u64),
                     livekit_room: lk_room_alias.clone(),
                     livekit_identity: lk_identity.clone(),
-                    owner_user_id: self
-                        .owner_user_id_for(&req.openid_token.matrix_server_name, &matrix_id),
+                    owner_user_id: matrix_id.clone(),
                 })
                 .await
                 .map_err(matrix_error_for_add_job)?;
@@ -1167,7 +1149,7 @@ impl Handler {
         }
 
         info!(matrix_id = %matrix_id, claimed_device_id = %req.member.claimed_device_id,
-            access = if is_full_access_user { "full" } else { "restricted" },
+            is_local = %is_local_user,
             matrix_room = %req.room_id, matrix_rtc_slot = %req.slot_id,
             lk_id = %lk_identity, room = %lk_room_alias,
             "Handler: generated SFU access token");
@@ -1205,26 +1187,20 @@ impl Handler {
             err: "Malformed user identifier".into(),
         })?;
 
-        // Local users always have full access.
-        debug!(matrix_id = %mxid_header,
-            access = if is_local { "full" } else { "restricted" },
+        debug!(matrix_id = %mxid_header, is_local = %is_local,
             "Handler: got Matrix user info (app-service)");
 
         let cs_api_url = self
             .resolve_cs_api_url_or_bad_request(&self.app_service_config.hs_server_name)
             .await?;
 
-        self.require_joined(
-            &cs_api_url,
-            &req.room_id,
-            JoinedSubject::User(mxid_header),
-            "The requesting user is not a member of the room",
-        )
-        .await?;
+        self.require_joined(&cs_api_url, &req.room_id, JoinedSubject::User(mxid_header))
+            .await?;
 
         if is_local {
             let lk_identity = livekit_identity_for(mxid_header, &req.member_id);
-            let lk_room_alias = livekit_room_alias_for(&req.room_id, &req.slot_id);
+            let lk_room_alias =
+                livekit_room_alias_for(&req.room_id, map_to_stable_m_call_slot_id(&req.slot_id));
 
             let token = self.get_join_token_or_internal_error(
                 &lk_room_alias,
@@ -1237,7 +1213,7 @@ impl Handler {
                 .await?;
 
             info!(matrix_id = %mxid_header, member_id = %req.member_id,
-                access = if is_local { "full" } else { "restricted" },
+                is_local = %is_local,
                 matrix_room = %req.room_id, matrix_rtc_slot = %req.slot_id,
                 lk_id = %lk_identity, room = %lk_room_alias,
                 "Handler: generated SFU access token (app-service)");
@@ -1248,24 +1224,16 @@ impl Handler {
                 &cs_api_url,
                 &req.room_id,
                 JoinedSubject::Server(target_server_name),
-                "The target server is not joined to the room",
             )
             .await?;
 
-            let ss_req = GetTokenSsRequest {
-                user_id: mxid_header.to_owned(),
-                url: req.url,
-                room_id: req.room_id,
-                slot_id: req.slot_id,
-                member_id: req.member_id,
-            };
             let resp = self
                 .deps
                 .request_get_token_via_federation(
                     &cs_api_url,
                     &self.app_service_config.as_token,
-                    target_server_name,
-                    &ss_req,
+                    mxid_header,
+                    &req,
                 )
                 .await
                 .map_err(|err| {
@@ -1275,7 +1243,7 @@ impl Handler {
                 })?;
 
             info!(matrix_id = %mxid_header, destination = %target_server_name,
-                matrix_room = %ss_req.room_id, matrix_rtc_slot = %ss_req.slot_id,
+                matrix_room = %req.room_id, matrix_rtc_slot = %req.slot_id,
                 "Handler: relayed SFU access token via federation proxy (app-service)");
 
             Ok(GetTokenCsResponse { jwt: resp.jwt })
@@ -1297,11 +1265,9 @@ impl Handler {
                 err: "Malformed user identifier".into(),
             })?;
         if user_server_name != origin_header {
-            return Err(MatrixErrorResponse {
-                status: 403,
-                errcode: "M_FORBIDDEN".into(),
-                err: "The user_id does not belong to the origin server".into(),
-            });
+            info!(user_id = %req.user_id, origin = %origin_header,
+                "Handler: user_id does not belong to the origin server");
+            return Err(forbidden());
         }
 
         let cs_api_url = self
@@ -1312,37 +1278,34 @@ impl Handler {
             &cs_api_url,
             &req.room_id,
             JoinedSubject::Server(&self.app_service_config.hs_server_name),
-            "This server is not joined to the room",
         )
         .await?;
 
-        self.require_joined(
-            &cs_api_url,
-            &req.room_id,
-            JoinedSubject::User(&req.user_id),
-            "The requesting user is not a member of the room",
-        )
-        .await?;
+        self.require_joined(&cs_api_url, &req.room_id, JoinedSubject::User(&req.user_id))
+            .await?;
 
         self.require_matching_lk_url(&req.url, "get_token_ss")?;
 
         let lk_identity = livekit_identity_for(&req.user_id, &req.member_id);
-        let lk_room_alias = livekit_room_alias_for(&req.room_id, &req.slot_id);
+        let lk_room_alias =
+            livekit_room_alias_for(&req.room_id, map_to_stable_m_call_slot_id(&req.slot_id));
 
-        // Federated participants relayed via the S-S API never get publish
-        // rights.
+        // Federated participants only subscribe unless the operator allows
+        // remote publishing for their homeserver.
+        let can_publish = self.may_publish_remotely(origin_header);
         let token = self.get_join_token_or_internal_error(
             &lk_room_alias,
             &lk_identity,
             &req.user_id,
-            false,
+            can_publish,
         )?;
 
         self.create_livekit_room_or_internal_error(&lk_room_alias, &req.user_id, &lk_identity)
             .await?;
 
         info!(user_id = %req.user_id, member_id = %req.member_id,
-            origin = %origin_header, matrix_room = %req.room_id, matrix_rtc_slot = %req.slot_id,
+            origin = %origin_header, can_publish = %can_publish,
+            matrix_room = %req.room_id, matrix_rtc_slot = %req.slot_id,
             lk_id = %lk_identity, room = %lk_room_alias,
             "Handler: generated SFU access token (app-service S-S)");
 
@@ -1362,12 +1325,12 @@ impl Handler {
             .verify_openid_token(&req.openid_token, &req.member.claimed_user_id)
             .await?;
 
-        // Delayed event delegation is restricted to full-access homeservers.
-        if !self.is_full_access_user(&req.openid_token.matrix_server_name) {
+        // Delayed event delegation is restricted to the configured homeserver.
+        if !self.is_local_user(&req.openid_token.matrix_server_name) {
             return Err(MatrixErrorResponse {
                 status: 403,
                 errcode: "M_FORBIDDEN".into(),
-                err: "Delegation of delayed events is only supported for full access users".into(),
+                err: "Delegation of delayed events is only supported for local users".into(),
             });
         }
 
@@ -1376,12 +1339,8 @@ impl Handler {
 
         let lk_identity =
             legacy_livekit_identity_for(&matrix_id, &req.member.claimed_device_id, &req.member.id);
-        let lk_room_alias = livekit_room_alias_for(&req.room_id, &req.slot_id);
-
-        // Verify that the Client-Server API can be resolved and prime the
-        // cache.
-        self.resolve_cs_api_url_or_bad_request(&req.openid_token.matrix_server_name)
-            .await?;
+        let lk_room_alias =
+            livekit_room_alias_for(&req.room_id, map_to_stable_m_call_slot_id(&req.slot_id));
 
         info!(room = %lk_room_alias, lk_id = %lk_identity, delay_id = %req.delay_id,
             matrix_server_name = %req.openid_token.matrix_server_name,
@@ -1393,7 +1352,7 @@ impl Handler {
             delay_timeout: Duration::from_millis(req.delay_timeout.max(0) as u64),
             livekit_room: lk_room_alias.clone(),
             livekit_identity: lk_identity.clone(),
-            owner_user_id: self.owner_user_id_for(&req.openid_token.matrix_server_name, &matrix_id),
+            owner_user_id: matrix_id.clone(),
         })
         .await
         .map_err(matrix_error_for_add_job)?;
@@ -1420,20 +1379,16 @@ impl Handler {
         })?;
 
         let lk_identity = livekit_identity_for(mxid_header, &req.member_id);
-        let lk_room_alias = livekit_room_alias_for(&req.room_id, &req.slot_id);
+        let lk_room_alias =
+            livekit_room_alias_for(&req.room_id, map_to_stable_m_call_slot_id(&req.slot_id));
 
         let cs_api_url = self
             .resolve_cs_api_url_or_bad_request(&self.app_service_config.hs_server_name)
             .await?;
 
         // A leave may only be delegated by a member of the room.
-        self.require_joined(
-            &cs_api_url,
-            &req.room_id,
-            JoinedSubject::User(mxid_header),
-            "The requesting user is not a member of the room",
-        )
-        .await?;
+        self.require_joined(&cs_api_url, &req.room_id, JoinedSubject::User(mxid_header))
+            .await?;
 
         let delay_timeout = self
             .look_up_delay_timeout(&cs_api_url, &req.delay_id, &req.room_id, mxid_header)
@@ -1458,6 +1413,7 @@ impl Handler {
     }
 
     pub fn prepare_router(self: &Arc<Self>) -> Router {
+        #[allow(unused_mut)]
         let mut router = Router::new()
             // Deprecated: pre-Matrix-2.0; remove once clients migrate to
             // /get_token.
@@ -1468,7 +1424,20 @@ impl Handler {
                 any(handle_delegate_delayed_leave),
             )
             .route("/sfu_webhook", any(handle_sfu_webhook))
-            .route("/healthz", any(healthcheck));
+            .route("/healthz", any(healthcheck))
+            .route("/_matrix/app/v1/ping", any(handle_appservice_ping))
+            .route(GET_TOKEN_CS_PATH, any(handle_get_token_cs))
+            .route(GET_TOKEN_CS_UNSTABLE_PATH, any(handle_get_token_cs))
+            .route(GET_TOKEN_SS_PATH, any(handle_get_token_ss))
+            .route(GET_TOKEN_SS_UNSTABLE_PATH, any(handle_get_token_ss))
+            .route(
+                DELEGATE_DELAYED_LEAVE_CS_PATH,
+                any(handle_delegate_delayed_leave_cs),
+            )
+            .route(
+                DELEGATE_DELAYED_LEAVE_CS_UNSTABLE_PATH,
+                any(handle_delegate_delayed_leave_cs),
+            );
 
         if self.share_arbiter.get().is_some() {
             router = router
@@ -1477,26 +1446,14 @@ impl Handler {
                 .route("/babacom/share/takeover", any(handle_share_takeover));
         }
 
-        if self.app_service_config.is_set_up() {
-            router = router
-                .route("/_matrix/app/v1/ping", any(handle_appservice_ping))
-                .route(
-                    "/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token",
-                    any(handle_get_token_cs),
-                )
-                .route(GET_TOKEN_SS_PATH, any(handle_get_token_ss))
-                .route(
-                    "/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave",
-                    any(handle_delegate_delayed_leave_cs),
-                );
-
-            #[cfg(feature = "appservice-ping-trigger")]
-            {
-                router = router.route("/appservice-ping", any(handle_appservice_ping_trigger));
-            }
+        #[cfg(feature = "appservice-ping-trigger")]
+        {
+            router = router.route("/appservice-ping", any(handle_appservice_ping_trigger));
         }
 
-        router.with_state(self.clone())
+        router
+            .fallback(handle_unrecognized)
+            .with_state(self.clone())
     }
 }
 
@@ -1506,12 +1463,7 @@ fn matrix_error_for_federation_token(err: FederationTokenError) -> MatrixErrorRe
         FederationTokenError::Destination {
             status: 403,
             errcode,
-        } if errcode == "M_FORBIDDEN" => MatrixErrorResponse {
-            status: 403,
-            errcode,
-            err: "The requesting user is not a member of the room on the destination homeserver"
-                .into(),
-        },
+        } if errcode == "M_FORBIDDEN" => forbidden(),
         FederationTokenError::Destination {
             status: 400,
             errcode,
@@ -1728,21 +1680,16 @@ async fn handle_share(handler: &Handler, req: Request, action: ShareAction) -> R
         Ok(matrix_id) => matrix_id,
         Err(err) => return apply_cors_json(matrix_error_into_response(&err)),
     };
-    if !handler.app_service_config.is_set_up() {
-        return apply_cors_json(matrix_error_response(
-            502,
-            "M_UNKNOWN",
-            "Unable to verify room membership",
-        ));
-    }
     if let Err(err) = handler
-        .verify_room_membership(&matrix_id, &request.room_id)
+        .enforce_legacy_membership(&matrix_id, &request.room_id)
         .await
     {
         return apply_cors_json(matrix_error_into_response(&err));
     }
 
-    let room = livekit_room_alias_for(&request.room_id, &request.slot_id);
+    // Same room alias as /get_token and /sfu/get, so the claim reaches the call.
+    let room =
+        livekit_room_alias_for(&request.room_id, map_to_stable_m_call_slot_id(&request.slot_id));
     // The participant must be one this user's tokens address: the identity
     // /get_token issues for (user, device, member), or the one /sfu/get
     // issues for (user, device).
@@ -1913,6 +1860,11 @@ async fn handle_delegate_delayed_leave(
         Err(err) => matrix_error_into_response(&err),
     };
     apply_cors_json(resp)
+}
+
+/// Answers requests for unknown endpoints with 404 M_UNRECOGNIZED as per the spec.
+async fn handle_unrecognized() -> Response {
+    matrix_error_response(404, "M_UNRECOGNIZED", "Unrecognized request")
 }
 
 async fn healthcheck(req: Request) -> Response {

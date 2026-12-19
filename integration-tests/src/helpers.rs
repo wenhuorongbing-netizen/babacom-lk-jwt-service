@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE files in the repository root for full details.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -22,7 +21,7 @@ const REDIS_JOBS_HASH_KEY: &str = "lk-jwt:jobs";
 /// its claims.
 #[track_caller]
 pub fn decode_livekit_jwt(jwt: &str) -> Value {
-    let key = DecodingKey::from_secret(LIVEKIT_SECRET.as_bytes());
+    let key = DecodingKey::from_secret(LIVEKIT_SECRET.as_bytes()).expect("invalid HMAC secret");
     let validation = Validation::new(Algorithm::HS256);
     let data = jsonwebtoken::decode::<Value>(jwt, &key, &validation)
         .unwrap_or_else(|e| panic!("failed to decode LiveKit JWT: {e} (jwt: {jwt})"));
@@ -207,25 +206,6 @@ pub async fn wait_for_delayed_event_request_count(
     }
 }
 
-/// The AS token that `app_service_env` configures.
-pub const APP_SERVICE_AS_TOKEN: &str = "as_token";
-
-/// Environment that makes the service the application service of the fake
-/// homeserver `hs`, for `ServiceConfig::extra_env`.
-pub fn app_service_env(hs: &FakeHomeserver) -> HashMap<String, String> {
-    HashMap::from([
-        (
-            "LIVEKIT_AS_TOKEN".to_owned(),
-            APP_SERVICE_AS_TOKEN.to_owned(),
-        ),
-        ("LIVEKIT_HS_TOKEN".to_owned(), "hs_token".to_owned()),
-        (
-            "LIVEKIT_HS_SERVER_NAME".to_owned(),
-            hs.server_name().to_owned(),
-        ),
-    ])
-}
-
 /// Assert that no /is_joined request has been recorded.
 #[track_caller]
 pub fn expect_no_is_joined_requests(hs: &FakeHomeserver) {
@@ -275,8 +255,7 @@ pub fn expect_no_fed_proxy_requests(hs: &FakeHomeserver) {
 }
 
 /// The `/get_token` S-S path from MSC4195.
-const GET_TOKEN_SS_PATH: &str =
-    "/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token";
+const GET_TOKEN_SS_PATH: &str = "/_matrix/federation/v1/rtc/livekit/get_token";
 
 /// Assert that exactly one /fed_proxy request targeting `destination` has
 /// been recorded with the specified parameters.
@@ -311,6 +290,13 @@ pub fn expect_fed_proxy_request(
         "unexpected fed_proxy relayed body"
     );
 }
+
+/// The stable slot ID of room-wide `m.call` application instances.
+pub const M_CALL_ROOM_SLOT_ID: &str = "m.call#room";
+
+/// The unstable slot ID of room-wide `m.call` application instances used by
+/// earlier implementations of MSC4196.
+pub const M_CALL_ROOM_SLOT_ID_UNSTABLE: &str = "m.call#ROOM";
 
 pub fn livekit_room_alias(matrix_room: &str, slot_id: &str) -> String {
     let marshalled =
@@ -409,7 +395,7 @@ pub async fn send_sfu_webhook(
     let token = jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(LIVEKIT_SECRET.as_bytes()),
+        &EncodingKey::from_secret(LIVEKIT_SECRET.as_bytes()).expect("invalid HMAC secret"),
     )
     .expect("failed to sign webhook token");
 

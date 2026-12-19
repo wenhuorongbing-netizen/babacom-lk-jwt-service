@@ -3,18 +3,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE files in the repository root for full details.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackInfo, TrackSource};
 use lk_jwt_service_integration_tests::{
-    APP_SERVICE_AS_TOKEN, FakeHomeserver, FakeSfu, FakeUser, Service, ServiceConfig,
-    app_service_env, decode_livekit_jwt, expect_is_joined_request, expect_matrix_error,
-    legacy_livekit_identity, livekit_room_alias, send_sfu_webhook,
+    APP_SERVICE_AS_TOKEN, FakeHomeserver, FakeSfu, FakeUser, M_CALL_ROOM_SLOT_ID,
+    M_CALL_ROOM_SLOT_ID_UNSTABLE, Service, ServiceConfig, decode_livekit_jwt,
+    expect_is_joined_request, expect_matrix_error, legacy_livekit_identity, livekit_room_alias,
+    send_sfu_webhook,
 };
 use serde_json::{Value, json};
 
 const ROOM_ID: &str = "!room:example.com";
-const SLOT_ID: &str = "m.call#ROOM";
+/// Element Call still sends the unstable slot ID; LiveKit room names use the
+/// stable one (`M_CALL_ROOM_SLOT_ID`), as /get_token does.
+const SLOT_ID: &str = M_CALL_ROOM_SLOT_ID_UNSTABLE;
 const MEMBER_ID: &str = "member-1";
 const DEVICE_ID: &str = "DEVICE";
 
@@ -45,14 +49,14 @@ async fn post(svc: &Service, path: &str, body: &Value) -> (u16, String) {
 }
 
 async fn start(hs: &FakeHomeserver, sfu: &FakeSfu, enabled: bool) -> Service {
-    let mut extra_env = app_service_env(hs);
-    extra_env.insert("BABACOM_SHARE_ARBITER".into(), enabled.to_string());
-    extra_env.insert("BABACOM_SHARE_REVOKE_TIMEOUT_MS".into(), "750".into());
     Service::start(ServiceConfig {
-        full_access_homeservers: vec![hs.server_name().to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides: hs.cs_api_url_override(),
         livekit_url: Some(sfu.url().to_owned()),
-        extra_env,
+        extra_env: HashMap::from([
+            ("BABACOM_SHARE_ARBITER".to_owned(), enabled.to_string()),
+            ("BABACOM_SHARE_REVOKE_TIMEOUT_MS".to_owned(), "750".to_owned()),
+        ]),
         ..Default::default()
     })
     .await
@@ -73,7 +77,7 @@ fn base_permission() -> ParticipantPermission {
 /// The JWT identity must be the one MatrixRTC clients derive from a membership
 /// (user, device, member); otherwise remote clients cannot match the participant.
 async fn join(svc: &Service, sfu: &FakeSfu, hs: &FakeHomeserver, user: &FakeUser) -> String {
-    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let room = livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID);
     let identity = legacy_livekit_identity(&user.user_id, DEVICE_ID, MEMBER_ID);
     let mut request = share_request(hs, user);
     let fields = request.as_object_mut().unwrap();
@@ -120,7 +124,7 @@ async fn one_holder_can_share_until_release() {
     let bob = hs.new_user("bob");
     let sfu = FakeSfu::new().await;
     let svc = start(&hs, &sfu, true).await;
-    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let room = livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID);
     let alice_identity = join(&svc, &sfu, &hs, &alice).await;
     let bob_identity = join(&svc, &sfu, &hs, &bob).await;
     let alice_request = share_request(&hs, &alice);
@@ -173,7 +177,7 @@ async fn lingering_screen_audio_blocks_claim_until_revocation_is_confirmed() {
     let bob = hs.new_user("bob");
     let sfu = FakeSfu::new().await;
     let svc = start(&hs, &sfu, true).await;
-    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let room = livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID);
     let alice_identity = join(&svc, &sfu, &hs, &alice).await;
     join(&svc, &sfu, &hs, &bob).await;
     let alice_request = share_request(&hs, &alice);
@@ -267,7 +271,7 @@ async fn claim_accepts_only_this_users_sfu_get_identity() {
     // Joined through the legacy /sfu/get endpoint, which names participants user:device.
     let legacy_identity = format!("{}:{DEVICE_ID}", alice.user_id);
     sfu.set_participant_info(
-        &livekit_room_alias(ROOM_ID, SLOT_ID),
+        &livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID),
         ParticipantInfo {
             identity: legacy_identity.clone(),
             permission: Some(base_permission()),
@@ -293,7 +297,7 @@ async fn leave_webhook_checks_that_the_holder_is_absent() {
     let bob = hs.new_user("bob");
     let sfu = FakeSfu::new().await;
     let svc = start(&hs, &sfu, true).await;
-    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let room = livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID);
     let identity = join(&svc, &sfu, &hs, &alice).await;
     join(&svc, &sfu, &hs, &bob).await;
 
@@ -354,7 +358,7 @@ async fn a_rejoin_with_stale_screen_rights_is_stripped() {
     let bob = hs.new_user("bob");
     let sfu = FakeSfu::new().await;
     let svc = start(&hs, &sfu, true).await;
-    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let room = livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID);
     let alice_identity = join(&svc, &sfu, &hs, &alice).await;
     let bob_identity = join(&svc, &sfu, &hs, &bob).await;
     expect_state(
@@ -404,7 +408,7 @@ async fn a_room_admin_can_take_over_after_the_old_share_is_revoked() {
     let bob = hs.new_user("bob");
     let sfu = FakeSfu::new().await;
     let svc = start(&hs, &sfu, true).await;
-    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let room = livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID);
     let alice_identity = join(&svc, &sfu, &hs, &alice).await;
     let bob_identity = join(&svc, &sfu, &hs, &bob).await;
     hs.set_room_admin(ROOM_ID, &bob.user_id);
@@ -460,7 +464,7 @@ async fn only_room_admins_can_take_over() {
     let bob = hs.new_user("bob");
     let sfu = FakeSfu::new().await;
     let svc = start(&hs, &sfu, true).await;
-    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let room = livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID);
     let alice_identity = join(&svc, &sfu, &hs, &alice).await;
     let bob_identity = join(&svc, &sfu, &hs, &bob).await;
     // Admin in another room only.
@@ -500,7 +504,7 @@ async fn a_takeover_waits_for_the_old_screen_audio_to_stop() {
     let bob = hs.new_user("bob");
     let sfu = FakeSfu::new().await;
     let svc = start(&hs, &sfu, true).await;
-    let room = livekit_room_alias(ROOM_ID, SLOT_ID);
+    let room = livekit_room_alias(ROOM_ID, M_CALL_ROOM_SLOT_ID);
     let alice_identity = join(&svc, &sfu, &hs, &alice).await;
     let bob_identity = join(&svc, &sfu, &hs, &bob).await;
     hs.set_room_admin(ROOM_ID, &bob.user_id);

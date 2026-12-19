@@ -16,19 +16,7 @@ use serde_json::{Value, json};
 const AS_TOKEN: &str = "as_token";
 const HS_TOKEN: &str = "hs_token";
 
-const GET_TOKEN_CS_PATH: &str = "/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token";
-
-/// App-service configuration as extra_env.
-fn app_service_env_with_hs_server_name(hs_server_name: &str) -> HashMap<String, String> {
-    HashMap::from([
-        ("LIVEKIT_AS_TOKEN".to_owned(), AS_TOKEN.to_owned()),
-        ("LIVEKIT_HS_TOKEN".to_owned(), HS_TOKEN.to_owned()),
-        (
-            "LIVEKIT_HS_SERVER_NAME".to_owned(),
-            hs_server_name.to_owned(),
-        ),
-    ])
-}
+const GET_TOKEN_CS_PATH: &str = "/_matrix/client/v1/rtc/livekit/get_token";
 
 /// Return a valid /rtc/livekit/get_token C-S request body.
 fn get_token_cs_request(lk_url: &str) -> Value {
@@ -91,8 +79,7 @@ async fn missing_hs_token() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;
@@ -115,8 +102,7 @@ async fn wrong_hs_token() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;
@@ -139,8 +125,7 @@ async fn missing_header() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;
@@ -157,8 +142,7 @@ async fn missing_header() {
 #[tokio::test]
 async fn malformed_header() {
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name("example.com"),
+        hs_server_name: "example.com".to_owned(),
         ..Default::default()
     })
     .await;
@@ -178,8 +162,7 @@ async fn url_mismatch() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;
@@ -201,8 +184,7 @@ async fn missing_url() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;
@@ -224,9 +206,8 @@ async fn not_a_room_member() {
     hs.set_not_joined("!room:example.com", &user.user_id);
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides: hs.cs_api_url_override(),
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -250,8 +231,7 @@ async fn unresolvable_cs_api() {
     // No CS API override, so it should fall back to .well-known discovery
     // against the fake homeserver, which doesn't serve it.
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;
@@ -273,8 +253,7 @@ async fn malformed_json() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;
@@ -291,8 +270,7 @@ async fn get_instead_of_post() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;
@@ -318,10 +296,9 @@ async fn no_server_name_success() {
     let sfu = FakeSfu::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides: hs.cs_api_url_override(),
         livekit_url: Some(sfu.url().to_owned()),
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -345,12 +322,13 @@ async fn no_server_name_success() {
     );
     assert_eq!(claims["video"]["roomJoin"].as_bool(), Some(true));
     assert_eq!(claims["video"]["canPublish"].as_bool(), Some(true));
+    assert_eq!(claims["video"]["canPublishData"].as_bool(), Some(true));
     assert_eq!(claims["video"]["canSubscribe"].as_bool(), Some(true));
     assert_eq!(
         claims["video"]["canUpdateOwnMetadata"].as_bool(),
-        Some(true)
+        Some(false)
     );
-    assert_eq!(claims["video"]["hidden"].as_bool(), Some(false));
+    assert_ne!(claims["video"]["hidden"].as_bool(), Some(true));
 
     expect_is_joined_request(&hs, "!room:example.com", &user.user_id, AS_TOKEN);
 
@@ -359,6 +337,43 @@ async fn no_server_name_success() {
     assert_eq!(
         claims["video"]["room"].as_str(),
         Some(rooms[0].name.as_str())
+    );
+}
+
+/// With LIVEKIT_CAN_UPDATE_OWN_METADATA enabled, the token grants updating the
+/// participant's own metadata.
+#[tokio::test]
+async fn can_update_own_metadata_success() {
+    let hs = FakeHomeserver::new().await;
+    let user = hs.new_user("alice");
+    let sfu = FakeSfu::new().await;
+
+    let svc = Service::start(ServiceConfig {
+        hs_server_name: hs.server_name().to_owned(),
+        cs_api_url_overrides: hs.cs_api_url_override(),
+        livekit_url: Some(sfu.url().to_owned()),
+        extra_env: HashMap::from([(
+            "LIVEKIT_CAN_UPDATE_OWN_METADATA".to_owned(),
+            "true".to_owned(),
+        )]),
+        ..Default::default()
+    })
+    .await;
+
+    let (status, body) = post_get_token_cs(
+        &svc,
+        get_token_cs_request(sfu.url()).to_string(),
+        Some(&user.user_id),
+    )
+    .await;
+
+    assert_eq!(status, 200, "body: {body}");
+
+    let response: Value = serde_json::from_str(&body).expect("response is not JSON");
+    let claims = decode_livekit_jwt(response["jwt"].as_str().unwrap_or_default());
+    assert_eq!(
+        claims["video"]["canUpdateOwnMetadata"].as_bool(),
+        Some(true)
     );
 }
 
@@ -371,10 +386,9 @@ async fn server_name_matching_own_hs_server_name_success() {
     let sfu = FakeSfu::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides: hs.cs_api_url_override(),
         livekit_url: Some(sfu.url().to_owned()),
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -407,10 +421,9 @@ async fn foreign_server_name_is_relayed_via_federation_proxy() {
     cs_api_url_overrides.extend(destination_hs.cs_api_url_override());
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides,
         livekit_url: Some(sfu.url().to_owned()),
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -458,9 +471,8 @@ async fn non_member_is_rejected_even_with_foreign_server_name() {
     hs.set_not_joined("!room:example.com", &user.user_id);
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides: hs.cs_api_url_override(),
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -489,9 +501,8 @@ async fn federation_proxy_forbidden_is_relayed_to_client() {
     cs_api_url_overrides.extend(destination_hs.cs_api_url_override());
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides,
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -525,9 +536,8 @@ async fn federation_proxy_invalid_param_is_relayed_to_client() {
     cs_api_url_overrides.extend(destination_hs.cs_api_url_override());
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides,
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -558,9 +568,8 @@ async fn federation_proxy_other_destination_error_surfaces_as_502() {
     cs_api_url_overrides.extend(destination_hs.cs_api_url_override());
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides,
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -590,9 +599,8 @@ async fn federation_proxy_403_with_unexpected_errcode_surfaces_as_502() {
     cs_api_url_overrides.extend(destination_hs.cs_api_url_override());
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides,
-        extra_env: app_service_env_with_hs_server_name(hs.server_name()),
         ..Default::default()
     })
     .await;

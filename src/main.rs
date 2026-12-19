@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use lk_jwt_service::config::{bind_addresses, parse_config};
+use lk_jwt_service::config::{BindAddresses, bind_addresses, parse_config};
 use lk_jwt_service::handler::Handler;
 use lk_jwt_service::helper::{LiveKitAuth, RealDeps};
 use lk_jwt_service::store::{Store, new_redis_store};
@@ -20,7 +20,7 @@ use lk_jwt_service::store::{Store, new_redis_store};
 async fn main() {
     // Multiple rustls crypto backends are enabled in the dependency graph,
     // so the process-level provider must be picked explicitly.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let log_level_string = std::env::var("LIVEKIT_LOG_LEVEL").unwrap_or_default();
     let (level, level_note) = match log_level_string.to_lowercase().as_str() {
@@ -57,23 +57,26 @@ async fn main() {
         }
     };
 
-    if !config.app_service_config.is_set_up() {
-        warn!(
-            "Not running as an application service is deprecated and might not work on recent servers"
-        );
-    }
+    let deps = match RealDeps::new(config.skip_verify_tls) {
+        Ok(deps) => Arc::new(deps),
+        Err(err) => {
+            eprintln!("Could not initialise dependencies: {err}");
+            std::process::exit(1);
+        }
+    };
 
-    let store: Option<Arc<dyn Store>> = if config.redis_url.is_empty() {
-        warn!("LIVEKIT_REDIS_URL not set. Using in-memory store.");
-        None
-    } else {
-        match new_redis_store(&config.redis_url).await {
+    let store: Option<Arc<dyn Store>> = match &config.redis_url {
+        None => {
+            warn!("LIVEKIT_REDIS_URL not set. Using in-memory store.");
+            None
+        }
+        Some(redis_url) => match new_redis_store(redis_url).await {
             Ok(store) => Some(store),
             Err(err) => {
                 eprintln!("Could not connect Redis store: {err}");
                 std::process::exit(1);
             }
-        }
+        },
     };
 
     let handler = Handler::new(
@@ -82,30 +85,26 @@ async fn main() {
             secret: config.secret.clone(),
             lk_url: config.lk_url.clone(),
         },
-        config.full_access_homeservers.clone(),
-        config.app_service_config,
+        config.app_service_config.clone(),
+        config.can_update_own_metadata,
         config.sanity_check_interval,
         config.cs_api_url_overrides.clone(),
         store,
-        Arc::new(RealDeps {
-            skip_verify_tls: config.skip_verify_tls,
-        }),
+        deps,
     );
 
     if let Some(revoke_timeout) = config.share_revoke_timeout {
         handler.enable_share_arbiter(revoke_timeout);
     }
 
-    if handler.verifies_legacy_membership() {
+    if !config
+        .app_service_config
+        .remote_can_publish_homeservers
+        .is_empty()
+    {
         info!(
-            "/sfu/get, /get_token and /delegate_delayed_leave verify room membership through the homeserver"
-        );
-    } else {
-        warn!(
-            LIVEKIT_FULL_ACCESS_HOMESERVERS = ?config.full_access_homeservers,
-            "/sfu/get, /get_token and /delegate_delayed_leave do not verify room membership: \
-             the homeserver can only vouch for membership when it is the only full-access homeserver \
-             and when it integrates the service as an application service"
+            LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS = ?config.app_service_config.remote_can_publish_homeservers,
+            "Users of the remote-publish homeservers may publish on the SFU via the S-S API"
         );
     }
 
@@ -117,28 +116,44 @@ async fn main() {
     info!(
         LIVEKIT_URL = %config.lk_url,
         LIVEKIT_JWT_BIND = %config.lk_jwt_bind,
-        LIVEKIT_FULL_ACCESS_HOMESERVERS = ?config.full_access_homeservers,
+        LIVEKIT_HS_SERVER_NAME = %config.app_service_config.hs_server_name,
         SkipVerifyTLS = config.skip_verify_tls,
         SanityCheckInterval = %sanity_check_interval_display,
+        CanUpdateOwnMetadata = config.can_update_own_metadata,
         "Starting service"
     );
 
-    let mut listener = None;
-    for bind_addr in bind_addresses(&config.lk_jwt_bind) {
-        match tokio::net::TcpListener::bind(&bind_addr).await {
-            Ok(bound) => {
-                listener = Some(bound);
-                break;
-            }
-            Err(err) => warn!(bind_addr, err = %err, "Failed to bind"),
-        }
-    }
-    let Some(listener) = listener else {
-        eprintln!("Failed to bind {}", config.lk_jwt_bind);
-        std::process::exit(1);
-    };
     let router = handler.prepare_router();
-    if let Err(err) = axum::serve(listener, router).await {
+    let served = match bind_addresses(&config.lk_jwt_bind) {
+        BindAddresses::Unix(path) => {
+            let _ = std::fs::remove_file(&path);
+            match tokio::net::UnixListener::bind(&path) {
+                Ok(listener) => axum::serve(listener, router).await,
+                Err(err) => {
+                    eprintln!("Failed to bind {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            }
+        }
+        BindAddresses::Tcp(addrs) => {
+            let mut listener = None;
+            for bind_addr in addrs {
+                match tokio::net::TcpListener::bind(&bind_addr).await {
+                    Ok(bound) => {
+                        listener = Some(bound);
+                        break;
+                    }
+                    Err(err) => warn!(bind_addr, err = %err, "Failed to bind"),
+                }
+            }
+            let Some(listener) = listener else {
+                eprintln!("Failed to bind {}", config.lk_jwt_bind);
+                std::process::exit(1);
+            };
+            axum::serve(listener, router).await
+        }
+    };
+    if let Err(err) = served {
         eprintln!("{err}");
         std::process::exit(1);
     }

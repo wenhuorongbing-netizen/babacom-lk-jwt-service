@@ -4,9 +4,12 @@
 // Please see LICENSE files in the repository root for full details.
 
 use lk_jwt_service_e2e_tests::{
-    LIVEKIT_A_SFU_ADDR, LIVEKIT_A_URL, MatrixUser, SYNAPSE_A_CS_API_URL, SYNAPSE_A_SERVER_NAME,
-    SYNAPSE_B_CS_API_URL, assert_stack_is_up, attempt_publish_track, create_and_join_room,
-    get_livekit_token, join_room_via, register_user, verify_livekit_token_is_usable,
+    LIVEKIT_A_SFU_ADDR, LIVEKIT_A_URL, LIVEKIT_B_SFU_ADDR, LIVEKIT_B_URL, LiveKitParticipant,
+    M_CALL_ROOM_SLOT_ID, M_CALL_ROOM_SLOT_ID_UNSTABLE, MatrixUser, SYNAPSE_A_CS_API_URL,
+    SYNAPSE_A_SERVER_NAME, SYNAPSE_B_CS_API_URL, SYNAPSE_B_SERVER_NAME, assert_stack_is_up,
+    attempt_publish_track, create_and_join_room, create_and_join_room_with_guest_access,
+    get_livekit_token, join_room_via, register_guest, register_user,
+    verify_livekit_token_is_usable,
 };
 
 /// Low-level POST to `/rtc/livekit/get_token` through `cs_api_url` as `user`,
@@ -21,11 +24,12 @@ async fn request_get_token(
     server_name: Option<&str>,
     livekit_url: &str,
     room_id: &str,
+    slot_id: &str,
     member_id: &str,
 ) -> (reqwest::StatusCode, serde_json::Value) {
     let mut json = serde_json::json!({
         "room_id": room_id,
-        "slot_id": "m.call#ROOM",
+        "slot_id": slot_id,
         "url": livekit_url,
         "member_id": member_id,
     });
@@ -35,7 +39,7 @@ async fn request_get_token(
 
     let resp = reqwest::Client::new()
         .post(format!(
-            "{cs_api_url}/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token"
+            "{cs_api_url}/_matrix/client/v1/rtc/livekit/get_token"
         ))
         .bearer_auth(&user.access_token)
         .json(&json)
@@ -56,6 +60,7 @@ async fn get_relayed_livekit_token(
     target_server_name: &str,
     livekit_url: &str,
     room_id: &str,
+    slot_id: &str,
     member_id: &str,
 ) -> String {
     let (status, body) = request_get_token(
@@ -64,6 +69,7 @@ async fn get_relayed_livekit_token(
         Some(target_server_name),
         livekit_url,
         room_id,
+        slot_id,
         member_id,
     )
     .await;
@@ -104,6 +110,46 @@ async fn get_token_local_sfu_succeeds() {
     verify_livekit_token_is_usable(LIVEKIT_A_SFU_ADDR, &jwt).await;
 }
 
+/// A joined local guest succeeds in getting a token for the local SFU, with
+/// the same access as a regular user.
+#[tokio::test]
+async fn get_token_local_sfu_succeeds_for_guest() {
+    assert_stack_is_up();
+
+    // Alice creates (and thus joins) a room guests may join, and a guest
+    // joins it.
+    let alice = register_user(SYNAPSE_A_CS_API_URL, "alice", "e2e-test-password").await;
+    let room_id = create_and_join_room_with_guest_access(SYNAPSE_A_CS_API_URL, &alice).await;
+    let guest = register_guest(SYNAPSE_A_CS_API_URL).await;
+    join_room_via(
+        SYNAPSE_A_CS_API_URL,
+        &guest,
+        &room_id,
+        SYNAPSE_A_SERVER_NAME,
+    )
+    .await;
+
+    // The guest requests a LiveKit token through Synapse's C-S API, which
+    // proxies guest requests under `rtc/livekit` to its lk-jwt-service
+    // running as an application service, too.
+    let jwt = get_livekit_token(
+        SYNAPSE_A_CS_API_URL,
+        &guest,
+        LIVEKIT_A_URL,
+        &room_id,
+        "m.call#ROOM",
+        "e2e-member-guest",
+    )
+    .await;
+
+    // The proof that matters: a real LiveKit SFU actually accepts the
+    // issued token and lets the guest publish into the room.
+    assert!(
+        attempt_publish_track(LIVEKIT_A_SFU_ADDR, &jwt).await,
+        "expected the guest's local token to be usable for publishing"
+    );
+}
+
 /// A joined user succeeds in getting a token for a remote SFU.
 #[tokio::test]
 async fn get_token_remote_sfu_succeeds() {
@@ -140,6 +186,7 @@ async fn get_token_remote_sfu_succeeds() {
         SYNAPSE_A_SERVER_NAME,
         LIVEKIT_A_URL,
         &room_id,
+        M_CALL_ROOM_SLOT_ID_UNSTABLE,
         "e2e-member",
     )
     .await;
@@ -149,8 +196,9 @@ async fn get_token_remote_sfu_succeeds() {
     verify_livekit_token_is_usable(LIVEKIT_A_SFU_ADDR, &jwt).await;
 }
 
-/// A remote user's token only grants subscribe rights: unlike a local
-/// user's, it cannot be used to publish into the room.
+/// A remote user's token only grants subscribe rights when the SFU's service
+/// has remote publishing switched off, which is the default that stack A
+/// runs with.
 #[tokio::test]
 async fn get_token_remote_sfu_cannot_publish() {
     assert_stack_is_up();
@@ -175,8 +223,8 @@ async fn get_token_remote_sfu_cannot_publish() {
     // and requests a token through his own homeserver's C-S API, naming hs A
     // as the MatrixRTC session's SFU-hosting homeserver. hs B relays this to
     // hs A via the MSC4512 federation proxy, which in turn calls the S-S
-    // endpoint on hs A's app service — the path that never grants publish
-    // rights.
+    // endpoint on hs A's app service, which has remote publishing switched
+    // off.
     let bob = register_user(SYNAPSE_B_CS_API_URL, "bob", "e2e-test-password").await;
     join_room_via(SYNAPSE_B_CS_API_URL, &bob, &room_id, SYNAPSE_A_SERVER_NAME).await;
     let bob_jwt = get_relayed_livekit_token(
@@ -185,6 +233,7 @@ async fn get_token_remote_sfu_cannot_publish() {
         SYNAPSE_A_SERVER_NAME,
         LIVEKIT_A_URL,
         &room_id,
+        M_CALL_ROOM_SLOT_ID_UNSTABLE,
         "e2e-member-bob",
     )
     .await;
@@ -199,6 +248,56 @@ async fn get_token_remote_sfu_cannot_publish() {
     assert!(
         !attempt_publish_track(LIVEKIT_A_SFU_ADDR, &bob_jwt).await,
         "expected bob's remote token to be rejected for publishing"
+    );
+}
+
+/// A remote user's token grants publish rights when the SFU's service has
+/// remote publishing switched on, as stack B's has.
+#[tokio::test]
+async fn get_token_remote_sfu_can_publish_when_allowed() {
+    assert_stack_is_up();
+
+    // Bob creates (and thus joins) a room on his own homeserver (hs B) and
+    // requests a token locally first, which creates the LiveKit room on hs
+    // B's SFU.
+    let bob = register_user(SYNAPSE_B_CS_API_URL, "bob", "e2e-test-password").await;
+    let room_id = create_and_join_room(SYNAPSE_B_CS_API_URL, &bob).await;
+    get_livekit_token(
+        SYNAPSE_B_CS_API_URL,
+        &bob,
+        LIVEKIT_B_URL,
+        &room_id,
+        "m.call#ROOM",
+        "e2e-member-bob",
+    )
+    .await;
+
+    // Alice, on hs A, joins the room and requests a token for hs B's SFU
+    // through her own homeserver, which relays it to hs B's app service.
+    let alice = register_user(SYNAPSE_A_CS_API_URL, "alice", "e2e-test-password").await;
+    join_room_via(
+        SYNAPSE_A_CS_API_URL,
+        &alice,
+        &room_id,
+        SYNAPSE_B_SERVER_NAME,
+    )
+    .await;
+    let alice_jwt = get_relayed_livekit_token(
+        SYNAPSE_A_CS_API_URL,
+        &alice,
+        SYNAPSE_B_SERVER_NAME,
+        LIVEKIT_B_URL,
+        &room_id,
+        M_CALL_ROOM_SLOT_ID_UNSTABLE,
+        "e2e-member-alice",
+    )
+    .await;
+
+    // The proof that matters: hs B's real LiveKit SFU lets Alice publish on
+    // a token requested through hs A.
+    assert!(
+        attempt_publish_track(LIVEKIT_B_SFU_ADDR, &alice_jwt).await,
+        "expected alice's remote token to be usable for publishing"
     );
 }
 
@@ -218,6 +317,7 @@ async fn get_token_rejects_non_member() {
         None,
         LIVEKIT_A_URL,
         &room_id,
+        M_CALL_ROOM_SLOT_ID_UNSTABLE,
         "e2e-member",
     )
     .await;
@@ -226,6 +326,36 @@ async fn get_token_rejects_non_member() {
         status.as_u16(),
         403,
         "expected 403 for a non-member, got {status}: {body}"
+    );
+    assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"));
+}
+
+/// A non-joined guest is rejected.
+#[tokio::test]
+async fn get_token_rejects_non_member_guest() {
+    assert_stack_is_up();
+
+    // Alice creates (and thus joins) a room guests may join; the guest never
+    // joins it.
+    let alice = register_user(SYNAPSE_A_CS_API_URL, "alice", "e2e-test-password").await;
+    let room_id = create_and_join_room_with_guest_access(SYNAPSE_A_CS_API_URL, &alice).await;
+    let guest = register_guest(SYNAPSE_A_CS_API_URL).await;
+
+    let (status, body) = request_get_token(
+        SYNAPSE_A_CS_API_URL,
+        &guest,
+        None,
+        LIVEKIT_A_URL,
+        &room_id,
+        M_CALL_ROOM_SLOT_ID,
+        "e2e-member-guest",
+    )
+    .await;
+
+    assert_eq!(
+        status.as_u16(),
+        403,
+        "expected 403 for a non-member guest, got {status}: {body}"
     );
     assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"));
 }
@@ -247,6 +377,7 @@ async fn get_token_rejects_when_remote_server_is_not_joined() {
         Some(SYNAPSE_A_SERVER_NAME),
         LIVEKIT_A_URL,
         &room_id,
+        M_CALL_ROOM_SLOT_ID_UNSTABLE,
         "e2e-member",
     )
     .await;
@@ -257,4 +388,112 @@ async fn get_token_rejects_when_remote_server_is_not_joined() {
         "expected the local homeserver to reject the request, got {status}: {body}"
     );
     assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"));
+}
+
+/// The stable and unstable slot ID for room-wide `m.call` apps admit to the same LiveKit room
+/// for two local users.
+#[tokio::test]
+async fn get_token_m_call_room_slot_stable_and_unstable_share_a_room() {
+    assert_stack_is_up();
+
+    // Alice creates (and thus joins) a room, Bob joins it too, both on hs A.
+    let alice = register_user(SYNAPSE_A_CS_API_URL, "alice", "e2e-test-password").await;
+    let room_id = create_and_join_room(SYNAPSE_A_CS_API_URL, &alice).await;
+    let bob = register_user(SYNAPSE_A_CS_API_URL, "bob", "e2e-test-password").await;
+    join_room_via(SYNAPSE_A_CS_API_URL, &bob, &room_id, SYNAPSE_A_SERVER_NAME).await;
+
+    // Alice is on a client that already uses the MSC4196 spelling, Bob on one
+    // that still uses the legacy spelling.
+    let alice_jwt = get_livekit_token(
+        SYNAPSE_A_CS_API_URL,
+        &alice,
+        LIVEKIT_A_URL,
+        &room_id,
+        M_CALL_ROOM_SLOT_ID,
+        "e2e-member-alice",
+    )
+    .await;
+    let bob_jwt = get_livekit_token(
+        SYNAPSE_A_CS_API_URL,
+        &bob,
+        LIVEKIT_A_URL,
+        &room_id,
+        M_CALL_ROOM_SLOT_ID_UNSTABLE,
+        "e2e-member-bob",
+    )
+    .await;
+
+    // Both users land in the same room. Bob, joining second, sees Alice already there.
+    let alice_participant = LiveKitParticipant::connect(LIVEKIT_A_SFU_ADDR, &alice_jwt).await;
+    let bob_participant = LiveKitParticipant::connect(LIVEKIT_A_SFU_ADDR, &bob_jwt).await;
+    assert_eq!(
+        bob_participant.join_info.room_name, alice_participant.join_info.room_name,
+        "expected both spellings to map to the same LiveKit room"
+    );
+    assert!(
+        bob_participant
+            .join_info
+            .other_participant_identities
+            .contains(&alice_participant.join_info.identity),
+        "expected bob to find alice in the room, got {:?}",
+        bob_participant.join_info.other_participant_identities
+    );
+    bob_participant.disconnect().await;
+    alice_participant.disconnect().await;
+}
+
+/// The stable and unstable slot ID for room-wide `m.call` apps admit to the same LiveKit room
+/// for two users on different servers.
+#[tokio::test]
+async fn get_token_remote_sfu_m_call_room_slot_stable_and_unstable_share_a_room() {
+    assert_stack_is_up();
+
+    // Alice creates (and thus joins) a room on hs A and requests a token
+    // locally first, which creates the LiveKit room on hs A's SFU. Her
+    // client still uses the unstable slot ID.
+    let alice = register_user(SYNAPSE_A_CS_API_URL, "alice", "e2e-test-password").await;
+    let room_id = create_and_join_room(SYNAPSE_A_CS_API_URL, &alice).await;
+    let alice_jwt = get_livekit_token(
+        SYNAPSE_A_CS_API_URL,
+        &alice,
+        LIVEKIT_A_URL,
+        &room_id,
+        M_CALL_ROOM_SLOT_ID_UNSTABLE,
+        "e2e-member-alice",
+    )
+    .await;
+
+    // Bob, on hs B, joins the room and requests a token for hs A's SFU
+    // through his own homeserver, using the stable slot ID. hs B relays
+    // the request to hs A's service via the federation proxy.
+    let bob = register_user(SYNAPSE_B_CS_API_URL, "bob", "e2e-test-password").await;
+    join_room_via(SYNAPSE_B_CS_API_URL, &bob, &room_id, SYNAPSE_A_SERVER_NAME).await;
+    let bob_jwt = get_relayed_livekit_token(
+        SYNAPSE_B_CS_API_URL,
+        &bob,
+        SYNAPSE_A_SERVER_NAME,
+        LIVEKIT_A_URL,
+        &room_id,
+        M_CALL_ROOM_SLOT_ID,
+        "e2e-member-bob",
+    )
+    .await;
+
+    // Both users land in the same room. Bob, joining second, sees Alice already there.
+    let alice_participant = LiveKitParticipant::connect(LIVEKIT_A_SFU_ADDR, &alice_jwt).await;
+    let bob_participant = LiveKitParticipant::connect(LIVEKIT_A_SFU_ADDR, &bob_jwt).await;
+    assert_eq!(
+        bob_participant.join_info.room_name, alice_participant.join_info.room_name,
+        "expected both spellings to map to the same LiveKit room"
+    );
+    assert!(
+        bob_participant
+            .join_info
+            .other_participant_identities
+            .contains(&alice_participant.join_info.identity),
+        "expected bob to find alice in the room, got {:?}",
+        bob_participant.join_info.other_participant_identities
+    );
+    bob_participant.disconnect().await;
+    alice_participant.disconnect().await;
 }

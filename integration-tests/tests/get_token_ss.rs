@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE files in the repository root for full details.
 
-use std::collections::HashMap;
-
 use lk_jwt_service_integration_tests::{
     DEFAULT_LK_URL, FakeHomeserver, FakeSfu, Service, ServiceConfig, decode_livekit_jwt,
     expect_is_joined_request, expect_matrix_error, livekit_identity,
@@ -15,20 +13,7 @@ const AS_TOKEN: &str = "as_token";
 const HS_TOKEN: &str = "hs_token";
 const ORIGIN_SERVER: &str = "origin.example.org";
 
-const GET_TOKEN_SS_PATH: &str =
-    "/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token";
-
-/// App-service configuration as extra_env.
-fn app_service_env(hs_server_name: &str) -> HashMap<String, String> {
-    HashMap::from([
-        ("LIVEKIT_AS_TOKEN".to_owned(), AS_TOKEN.to_owned()),
-        ("LIVEKIT_HS_TOKEN".to_owned(), HS_TOKEN.to_owned()),
-        (
-            "LIVEKIT_HS_SERVER_NAME".to_owned(),
-            hs_server_name.to_owned(),
-        ),
-    ])
-}
+const GET_TOKEN_SS_PATH: &str = "/_matrix/federation/v1/rtc/livekit/get_token";
 
 /// Return a valid /rtc/livekit/get_token S-S request body.
 fn get_token_ss_request(user_id: &str, lk_url: &str) -> Value {
@@ -68,8 +53,7 @@ async fn post_get_token_ss(
 #[tokio::test]
 async fn missing_hs_token() {
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env("example.com"),
+        hs_server_name: "example.com".to_owned(),
         ..Default::default()
     })
     .await;
@@ -89,8 +73,7 @@ async fn missing_hs_token() {
 #[tokio::test]
 async fn wrong_hs_token() {
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env("example.com"),
+        hs_server_name: "example.com".to_owned(),
         ..Default::default()
     })
     .await;
@@ -110,8 +93,7 @@ async fn wrong_hs_token() {
 #[tokio::test]
 async fn missing_origin_header() {
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env("example.com"),
+        hs_server_name: "example.com".to_owned(),
         ..Default::default()
     })
     .await;
@@ -131,8 +113,7 @@ async fn missing_origin_header() {
 #[tokio::test]
 async fn missing_url() {
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env("example.com"),
+        hs_server_name: "example.com".to_owned(),
         ..Default::default()
     })
     .await;
@@ -154,8 +135,7 @@ async fn missing_url() {
 #[tokio::test]
 async fn malformed_json() {
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env("example.com"),
+        hs_server_name: "example.com".to_owned(),
         ..Default::default()
     })
     .await;
@@ -170,8 +150,7 @@ async fn malformed_json() {
 #[tokio::test]
 async fn get_instead_of_post() {
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env("example.com"),
+        hs_server_name: "example.com".to_owned(),
         ..Default::default()
     })
     .await;
@@ -187,17 +166,19 @@ async fn get_instead_of_post() {
 }
 
 /// A valid request from a joined user of the origin server succeeds, the
-/// user's membership is verified, and the LiveKit room is created.
+/// user's membership is verified, and the LiveKit room is created. With
+/// LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS set to `*` any remote user may
+/// publish.
 #[tokio::test]
 async fn success() {
     let hs = FakeHomeserver::new().await;
     let sfu = FakeSfu::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
+        remote_can_publish_homeservers: Some(vec!["*".to_owned()]),
         cs_api_url_overrides: hs.cs_api_url_override(),
         livekit_url: Some(sfu.url().to_owned()),
-        extra_env: app_service_env(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -220,8 +201,9 @@ async fn success() {
         Some(livekit_identity("@alice:origin.example.org", "member-1").as_str())
     );
     assert_eq!(claims["video"]["roomJoin"].as_bool(), Some(true));
-    assert_eq!(claims["video"]["roomCreate"].as_bool(), Some(false));
-    assert_eq!(claims["video"]["canPublish"].as_bool(), Some(false));
+    assert_ne!(claims["video"]["roomCreate"].as_bool(), Some(true));
+    assert_eq!(claims["video"]["canPublish"].as_bool(), Some(true));
+    assert_eq!(claims["video"]["canPublishData"].as_bool(), Some(true));
     assert_eq!(claims["video"]["canSubscribe"].as_bool(), Some(true));
 
     expect_is_joined_request(
@@ -239,6 +221,150 @@ async fn success() {
     );
 }
 
+/// When LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS names other homeservers, a joined
+/// user of an unlisted origin server still gets a token, but one that only
+/// grants subscribing.
+#[tokio::test]
+async fn unlisted_origin_only_subscribes() {
+    let hs = FakeHomeserver::new().await;
+    let sfu = FakeSfu::new().await;
+
+    let svc = Service::start(ServiceConfig {
+        hs_server_name: hs.server_name().to_owned(),
+        remote_can_publish_homeservers: Some(vec!["someone-else.example.org".to_owned()]),
+        cs_api_url_overrides: hs.cs_api_url_override(),
+        livekit_url: Some(sfu.url().to_owned()),
+        ..Default::default()
+    })
+    .await;
+
+    let (status, body) = post_get_token_ss(
+        &svc,
+        get_token_ss_request("@alice:origin.example.org", sfu.url()).to_string(),
+        Some(ORIGIN_SERVER),
+        Some(HS_TOKEN),
+    )
+    .await;
+
+    assert_eq!(status, 200, "body: {body}");
+    let response: Value = serde_json::from_str(&body).expect("response is not JSON");
+    let claims = decode_livekit_jwt(response["jwt"].as_str().unwrap_or_default());
+    assert_eq!(claims["video"]["canPublish"].as_bool(), Some(false));
+    assert_eq!(claims["video"]["canSubscribe"].as_bool(), Some(true));
+
+    // Membership is verified for subscribers just the same.
+    expect_is_joined_request(
+        &hs,
+        "!room:example.com",
+        "@alice:origin.example.org",
+        AS_TOKEN,
+    );
+}
+
+/// An empty LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS switches remote publishing
+/// off for everyone.
+#[tokio::test]
+async fn empty_remote_can_publish_list_lets_nobody_publish() {
+    let hs = FakeHomeserver::new().await;
+    let sfu = FakeSfu::new().await;
+
+    let svc = Service::start(ServiceConfig {
+        hs_server_name: hs.server_name().to_owned(),
+        remote_can_publish_homeservers: Some(vec![]),
+        cs_api_url_overrides: hs.cs_api_url_override(),
+        livekit_url: Some(sfu.url().to_owned()),
+        ..Default::default()
+    })
+    .await;
+
+    let (status, body) = post_get_token_ss(
+        &svc,
+        get_token_ss_request("@alice:origin.example.org", sfu.url()).to_string(),
+        Some(ORIGIN_SERVER),
+        Some(HS_TOKEN),
+    )
+    .await;
+
+    assert_eq!(status, 200, "body: {body}");
+    let response: Value = serde_json::from_str(&body).expect("response is not JSON");
+    let claims = decode_livekit_jwt(response["jwt"].as_str().unwrap_or_default());
+    assert_eq!(claims["video"]["canPublish"].as_bool(), Some(false));
+}
+
+/// Leaving LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS unset keeps remote
+/// publishing off for everyone, which is the default.
+#[tokio::test]
+async fn unset_remote_can_publish_list_lets_nobody_publish() {
+    let hs = FakeHomeserver::new().await;
+    let sfu = FakeSfu::new().await;
+
+    let svc = Service::start(ServiceConfig {
+        hs_server_name: hs.server_name().to_owned(),
+        cs_api_url_overrides: hs.cs_api_url_override(),
+        livekit_url: Some(sfu.url().to_owned()),
+        ..Default::default()
+    })
+    .await;
+
+    let (status, body) = post_get_token_ss(
+        &svc,
+        get_token_ss_request("@alice:origin.example.org", sfu.url()).to_string(),
+        Some(ORIGIN_SERVER),
+        Some(HS_TOKEN),
+    )
+    .await;
+
+    assert_eq!(status, 200, "body: {body}");
+    let response: Value = serde_json::from_str(&body).expect("response is not JSON");
+    let claims = decode_livekit_jwt(response["jwt"].as_str().unwrap_or_default());
+    assert_eq!(claims["video"]["canPublish"].as_bool(), Some(false));
+    assert_eq!(claims["video"]["canSubscribe"].as_bool(), Some(true));
+}
+
+/// canPublishData follows canPublish. Users of listed origin servers may
+/// publish data, others may not.
+#[tokio::test]
+async fn can_publish_data_follows_can_publish() {
+    let hs = FakeHomeserver::new().await;
+    let sfu = FakeSfu::new().await;
+
+    let svc = Service::start(ServiceConfig {
+        hs_server_name: hs.server_name().to_owned(),
+        remote_can_publish_homeservers: Some(vec![ORIGIN_SERVER.to_owned()]),
+        cs_api_url_overrides: hs.cs_api_url_override(),
+        livekit_url: Some(sfu.url().to_owned()),
+        ..Default::default()
+    })
+    .await;
+
+    for (user_id, origin, want) in [
+        ("@alice:origin.example.org", ORIGIN_SERVER, true),
+        ("@bob:unlisted.example.org", "unlisted.example.org", false),
+    ] {
+        let (status, body) = post_get_token_ss(
+            &svc,
+            get_token_ss_request(user_id, sfu.url()).to_string(),
+            Some(origin),
+            Some(HS_TOKEN),
+        )
+        .await;
+
+        assert_eq!(status, 200, "{origin}: body: {body}");
+        let response: Value = serde_json::from_str(&body).expect("response is not JSON");
+        let claims = decode_livekit_jwt(response["jwt"].as_str().unwrap_or_default());
+        assert_eq!(
+            claims["video"]["canPublish"].as_bool(),
+            Some(want),
+            "{origin}: canPublish"
+        );
+        assert_eq!(
+            claims["video"]["canPublishData"].as_bool(),
+            Some(want),
+            "{origin}: canPublishData"
+        );
+    }
+}
+
 /// A request is rejected when the requesting user is not joined to the room.
 #[tokio::test]
 async fn user_not_a_member() {
@@ -246,9 +372,8 @@ async fn user_not_a_member() {
     hs.set_not_joined("!room:example.com", "@alice:origin.example.org");
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides: hs.cs_api_url_override(),
-        extra_env: app_service_env(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -271,9 +396,8 @@ async fn user_id_domain_mismatch() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides: hs.cs_api_url_override(),
-        extra_env: app_service_env(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -295,9 +419,8 @@ async fn url_mismatch() {
     let hs = FakeHomeserver::new().await;
 
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
+        hs_server_name: hs.server_name().to_owned(),
         cs_api_url_overrides: hs.cs_api_url_override(),
-        extra_env: app_service_env(hs.server_name()),
         ..Default::default()
     })
     .await;
@@ -325,8 +448,7 @@ async fn unresolvable_cs_api() {
     // No CS API override, so it should fall back to .well-known discovery
     // against the fake homeserver, which doesn't serve it.
     let svc = Service::start(ServiceConfig {
-        full_access_homeservers: vec!["*".to_owned()],
-        extra_env: app_service_env(hs.server_name()),
+        hs_server_name: hs.server_name().to_owned(),
         ..Default::default()
     })
     .await;

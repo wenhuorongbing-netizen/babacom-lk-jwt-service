@@ -1,0 +1,96 @@
+name: Build static binaries
+
+on:
+  workflow_call:
+    inputs:
+      version-tag:
+        description: Release tag to inject as the manifest version. Left untouched if empty.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & smoke test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: amd64
+            runner: ubuntu-26.04
+            # Pin the C compiler to baseline x86-64, matching what the Rust x86_64
+            # target assumes. This avoids inheriting defaults from Ubuntu's gcc.
+            cflags: -march=x86-64
+            qemu: qemu-x86_64
+            # Baseline x86-64 (no SSSE3/SSE4/AVX).
+            qemu_cpu: qemu64
+          - target: aarch64-unknown-linux-musl
+            arch: arm64
+            runner: ubuntu-26.04-arm
+            # Pin the C compiler to baseline ARMv8.0-A, matching what the Rust
+            # aarch64 target assumes. This avoids inheriting defaults from Ubuntu's
+            # gcc.
+            cflags: -march=armv8-a
+            qemu: qemu-aarch64
+            # ARMv8.0-A (no LSE atomics, no SVE, no v8.2 extensions).
+            qemu_cpu: cortex-a53
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Inject manifest version from tag
+        if: inputs.version-tag != ''
+        env:
+          TAG: ${{ inputs.version-tag }}
+        run: .github/scripts/inject-version.sh "$TAG"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # Use cargo-auditable to embed the list of crates the binaries were built from
+      # into the binaries themselves. The binaries would otherwise not be compatible
+      # with SBOM generators.
+      - name: Install cargo-auditable
+        run: |
+          version=$(sed -n 's/^ARG CARGO_AUDITABLE_VERSION=//p' Dockerfile)
+          if [ -z "$version" ]; then
+            echo "::error::No CARGO_AUDITABLE_VERSION found in the Dockerfile"
+            exit 1
+          fi
+          cargo install cargo-auditable --locked --version "$version"
+      - run: mkdir build
+      - name: Build static binary
+        run: cargo auditable build --release --locked --target "${{ matrix.target }}"
+        env:
+          CC: musl-gcc
+          CFLAGS: ${{ matrix.cflags }}
+      - run: cp "target/${{ matrix.target }}/release/lk-jwt-service" "build/lk-jwt-service_linux_${{ matrix.arch }}"
+      - name: Smoke test
+        uses: $/.github/actions/smoke-test-binaries
+        with:
+          service: target/${{ matrix.target }}/release/lk-jwt-service
+          healthcheck: target/${{ matrix.target }}/release/healthcheck
+          qemu: ${{ matrix.qemu }}
+          qemu-cpu: ${{ matrix.qemu_cpu }}
+      - name: Install syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Check SBOM
+        run: cargo xtask sbom "target/${{ matrix.target }}/release/lk-jwt-service" "target/${{ matrix.target }}/release/healthcheck"
+      - name: Upload binary as artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-linux-${{ matrix.arch }}
+          path: build/lk-jwt-service_linux_${{ matrix.arch }}
+          if-no-files-found: error
