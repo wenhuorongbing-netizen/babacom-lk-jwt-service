@@ -55,7 +55,10 @@ async fn start(hs: &FakeHomeserver, sfu: &FakeSfu, enabled: bool) -> Service {
         livekit_url: Some(sfu.url().to_owned()),
         extra_env: HashMap::from([
             ("BABACOM_SHARE_ARBITER".to_owned(), enabled.to_string()),
-            ("BABACOM_SHARE_REVOKE_TIMEOUT_MS".to_owned(), "750".to_owned()),
+            (
+                "BABACOM_SHARE_REVOKE_TIMEOUT_MS".to_owned(),
+                "750".to_owned(),
+            ),
         ]),
         ..Default::default()
     })

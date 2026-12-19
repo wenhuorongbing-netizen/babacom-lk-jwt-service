@@ -1688,8 +1688,10 @@ async fn handle_share(handler: &Handler, req: Request, action: ShareAction) -> R
     }
 
     // Same room alias as /get_token and /sfu/get, so the claim reaches the call.
-    let room =
-        livekit_room_alias_for(&request.room_id, map_to_stable_m_call_slot_id(&request.slot_id));
+    let room = livekit_room_alias_for(
+        &request.room_id,
+        map_to_stable_m_call_slot_id(&request.slot_id),
+    );
     // The participant must be one this user's tokens address: the identity
     // /get_token issues for (user, device, member), or the one /sfu/get
     // issues for (user, device).
