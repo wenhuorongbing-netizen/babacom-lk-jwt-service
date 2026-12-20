@@ -149,7 +149,7 @@ async fn one_holder_can_share_until_release() {
         Some(granted)
     );
     let (status, body) = post(&svc, "/babacom/share/claim", &bob_request).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_BUSY");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.SHARE_BUSY");
     assert_eq!(
         sfu.participant_info(&room, &bob_identity)
             .unwrap()
@@ -198,9 +198,9 @@ async fn lingering_screen_audio_blocks_claim_until_revocation_is_confirmed() {
     sfu.set_participant_info(&room, alice_participant);
 
     let (status, body) = post(&svc, "/babacom/share/release", &alice_request).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_UNKNOWN");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.SHARE_UNKNOWN");
     let (status, body) = post(&svc, "/babacom/share/claim", &bob_request).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_UNKNOWN");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.SHARE_UNKNOWN");
     let mut alice_participant = sfu.participant_info(&room, &alice_identity).unwrap();
     assert_eq!(alice_participant.permission, Some(base_permission()));
     alice_participant.tracks.clear();
@@ -236,7 +236,7 @@ async fn claim_requires_verified_room_membership_and_an_sfu_participant() {
     expect_is_joined_request(&hs, ROOM_ID, &alice.user_id, APP_SERVICE_AS_TOKEN);
 
     let (status, body) = post(&svc, "/babacom/share/claim", &share_request(&hs, &bob)).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.NOT_IN_CALL");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.NOT_IN_CALL");
 }
 
 #[tokio::test]
@@ -256,7 +256,7 @@ async fn claim_targets_the_device_that_joined() {
     let mut other_device = share_request(&hs, &alice);
     other_device["device_id"] = json!("OTHER");
     let (status, body) = post(&svc, "/babacom/share/claim", &other_device).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.NOT_IN_CALL");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.NOT_IN_CALL");
 
     expect_state(
         post(&svc, "/babacom/share/claim", &share_request(&hs, &alice)).await,
@@ -344,7 +344,7 @@ async fn a_claim_that_arrives_after_its_release_is_refused() {
 
     expect_state(post(&svc, "/babacom/share/release", &request).await, "free");
     let (status, body) = post(&svc, "/babacom/share/claim", &request).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_STALE");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.SHARE_STALE");
 
     let mut next_attempt = request;
     next_attempt["attempt_id"] = json!("alice-2");
@@ -424,9 +424,9 @@ async fn a_room_admin_can_take_over_after_the_old_share_is_revoked() {
 
     // The busy answer tells Bob that he may take over.
     let (status, body) = post(&svc, "/babacom/share/claim", &bob_request).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_BUSY");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.SHARE_BUSY");
     let busy: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(busy["io.babacom.can_take_over"], json!(true));
+    assert_eq!(busy["com.babacom.can_take_over"], json!(true));
     let state_read = hs.room_state_requests().pop().expect("power levels read");
     assert_eq!(state_read.room_id, ROOM_ID);
     assert_eq!(state_read.user_id, bob.user_id);
@@ -450,14 +450,14 @@ async fn a_room_admin_can_take_over_after_the_old_share_is_revoked() {
 
     // Alice's client releases the share it lost; Bob keeps his.
     let (status, body) = post(&svc, "/babacom/share/release", &alice_request).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_STALE");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.SHARE_STALE");
     assert_eq!(permission(&bob_identity), Some(granted));
     let mut alice_again = alice_request;
     alice_again["attempt_id"] = json!("alice-2");
     let (status, body) = post(&svc, "/babacom/share/claim", &alice_again).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_BUSY");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.SHARE_BUSY");
     let busy: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(busy["io.babacom.can_take_over"], json!(false));
+    assert_eq!(busy["com.babacom.can_take_over"], json!(false));
 }
 
 #[tokio::test]
@@ -478,7 +478,7 @@ async fn only_room_admins_can_take_over() {
     );
 
     let (status, body) = post(&svc, "/babacom/share/takeover", &share_request(&hs, &bob)).await;
-    expect_matrix_error(status, &body, 403, "IO.BABACOM.TAKEOVER_FORBIDDEN");
+    expect_matrix_error(status, &body, 403, "COM.BABACOM.TAKEOVER_FORBIDDEN");
     let alice_sources = sfu
         .participant_info(&room, &alice_identity)
         .unwrap()
@@ -524,7 +524,7 @@ async fn a_takeover_waits_for_the_old_screen_audio_to_stop() {
     sfu.set_participant_info(&room, alice_participant);
 
     let (status, body) = post(&svc, "/babacom/share/takeover", &bob_request).await;
-    expect_matrix_error(status, &body, 409, "IO.BABACOM.SHARE_UNKNOWN");
+    expect_matrix_error(status, &body, 409, "COM.BABACOM.SHARE_UNKNOWN");
     assert_eq!(
         sfu.participant_info(&room, &bob_identity)
             .unwrap()
