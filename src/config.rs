@@ -6,6 +6,7 @@
 //! Environment-driven configuration parsing.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rust_yaml::{Value, Yaml};
@@ -13,13 +14,52 @@ use tracing::{info, warn};
 
 use crate::helper::CsApiUrl;
 
+/// A Redis connection URL.
+#[derive(Clone, PartialEq)]
+pub struct RedisUrl(url::Url);
+
+impl RedisUrl {
+    /// Produces the full URL, including the password if there is one.
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::str::FromStr for RedisUrl {
+    type Err = url::ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        url::Url::parse(s).map(Self)
+    }
+}
+
+impl std::fmt::Display for RedisUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut redacted = self.0.clone();
+        // Strip the password from the URL if needed.
+        if redacted.password().is_some() {
+            // Only fails for URLs that cannot carry credentials, which
+            // therefore cannot have had a password to begin with.
+            let _ = redacted.set_password(Some("REDACTED"));
+        }
+        write!(f, "{redacted}")
+    }
+}
+
+impl std::fmt::Debug for RedisUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Reuse the `Display` implementation to strip the password from
+        // the URL if needed.
+        write!(f, "{:?}", self.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub key: String,
     pub secret: String,
     pub lk_url: String,
     pub skip_verify_tls: bool,
-    pub full_access_homeservers: Vec<String>,
     pub lk_jwt_bind: String,
     /// The period at which the job worker re-checks whether connected
     /// participants are still present on the SFU. Zero (the default) disables
@@ -32,13 +72,16 @@ pub struct Config {
     /// be preferred over .well-known resolution for the contained server names.
     pub cs_api_url_overrides: HashMap<String, CsApiUrl>,
     /// Connection URL for the Redis store.
-    pub redis_url: String,
+    pub redis_url: Option<RedisUrl>,
     /// Tokens used for authenticating requests to and from the homeserver.
     pub app_service_config: AppServiceConfig,
+    /// Whether issued tokens grant participants the right to update their own
+    /// metadata.
+    pub can_update_own_metadata: bool,
 }
 
 /// Configuration options used for running as an application service.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppServiceConfig {
     /// A secret token that will be used to authenticate requests to the homeserver.
     pub as_token: String,
@@ -46,22 +89,21 @@ pub struct AppServiceConfig {
     pub hs_token: String,
     /// The associated homeserver's server_name.
     pub hs_server_name: String,
-}
-
-impl AppServiceConfig {
-    /// Whether the config is fully empty.
-    pub fn is_empty(&self) -> bool {
-        self.as_token.is_empty() && self.hs_token.is_empty() && self.hs_server_name.is_empty()
-    }
-
-    /// Whether the config has been set up or is (partially) empty.
-    pub fn is_set_up(&self) -> bool {
-        !self.as_token.is_empty() && !self.hs_token.is_empty() && !self.hs_server_name.is_empty()
-    }
+    /// The homeservers whose users may publish on the SFU when their token
+    /// request is relayed over federation.
+    pub remote_can_publish_homeservers: Vec<String>,
 }
 
 fn env_var(name: &str) -> String {
     std::env::var(name).unwrap_or_default()
+}
+
+/// Parses a comma- or whitespace-separated list of server names.
+fn parse_server_list(raw: &str) -> Vec<String> {
+    raw.replace(',', " ")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
 pub fn read_key_secret() -> Result<(String, String), String> {
@@ -108,10 +150,19 @@ pub fn read_key_secret() -> Result<(String, String), String> {
     ))
 }
 
+/// The error reported when the application service configuration is incomplete.
+const APP_SERVICE_CONFIG_MISSING_MSG: &str = "The app service token(s) (LIVEKIT_AS_TOKEN/LIVEKIT_HS_TOKEN or \
+     LIVEKIT_AS_REGISTRATION_FILE) and LIVEKIT_HS_SERVER_NAME must be set.";
+
 /// Read the application service configuration from environment variables.
 pub fn read_app_service_config() -> Result<AppServiceConfig, String> {
-    let hs_server_name = env_var("LIVEKIT_HS_SERVER_NAME");
+    let hs_server_name = env_var("LIVEKIT_HS_SERVER_NAME").trim().to_owned();
     let path = env_var("LIVEKIT_AS_REGISTRATION_FILE");
+
+    // Unset means the default of letting no remote user publish.
+    let remote_can_publish_homeservers = std::env::var("LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS")
+        .map(|raw| parse_server_list(&raw))
+        .unwrap_or_default();
 
     let config = if !path.is_empty() {
         let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -132,6 +183,7 @@ pub fn read_app_service_config() -> Result<AppServiceConfig, String> {
             as_token,
             hs_token,
             hs_server_name,
+            remote_can_publish_homeservers,
         }
     } else {
         let as_token = env_var("LIVEKIT_AS_TOKEN").trim().to_owned();
@@ -141,16 +193,13 @@ pub fn read_app_service_config() -> Result<AppServiceConfig, String> {
             as_token,
             hs_token,
             hs_server_name,
+            remote_can_publish_homeservers,
         }
     };
 
-    if !config.is_empty() && !config.is_set_up() {
-        return Err(
-            "The app service token(s) (LIVEKIT_AS_TOKEN/LIVEKIT_HS_TOKEN or \
-             LIVEKIT_AS_REGISTRATION_FILE) and LIVEKIT_HS_SERVER_NAME must either all be set or \
-             all be left empty"
-                .into(),
-        );
+    if config.as_token.is_empty() || config.hs_token.is_empty() || config.hs_server_name.is_empty()
+    {
+        return Err(APP_SERVICE_CONFIG_MISSING_MSG.into());
     }
 
     Ok(config)
@@ -228,12 +277,15 @@ pub fn parse_config() -> Result<Config, String> {
         return Err("LIVEKIT_KEY* / LIVEKIT_SECRET* and LIVEKIT_URL must be set".into());
     }
 
-    let full_access_homeservers = env_var("LIVEKIT_FULL_ACCESS_HOMESERVERS");
-    if full_access_homeservers.is_empty() {
-        return Err("LIVEKIT_FULL_ACCESS_HOMESERVERS environment variable must be set to the homeserver(s) you intend to serve — see README for guidance".into());
+    if std::env::var_os("LIVEKIT_FULL_ACCESS_HOMESERVERS").is_some() {
+        warn!("LIVEKIT_FULL_ACCESS_HOMESERVERS is no longer supported and ignored");
     }
 
     let lk_jwt_bind = parse_bind()?;
+
+    let can_update_own_metadata = env_var("LIVEKIT_CAN_UPDATE_OWN_METADATA")
+        .trim()
+        .eq_ignore_ascii_case("true");
 
     let mut sanity_check_interval = Duration::ZERO;
     let sanity_check_raw = env_var("LIVEKIT_SANITY_CHECK_INTERVAL_SECONDS");
@@ -275,55 +327,59 @@ pub fn parse_config() -> Result<Config, String> {
 
     let app_service_config = read_app_service_config()?;
 
-    let mut redis_url_string = env_var("LIVEKIT_REDIS_URL");
+    let redis_url_string = env_var("LIVEKIT_REDIS_URL");
     let redis_password = env_var("LIVEKIT_REDIS_PASSWORD");
-    if redis_url_string.is_empty() {
+    let redis_url = if redis_url_string.is_empty() {
         if !redis_password.is_empty() {
             warn!(
                 "LIVEKIT_REDIS_PASSWORD was set without setting LIVEKIT_REDIS_URL. Continuing without Redis support"
             );
         }
+        None
     } else {
-        match url::Url::parse(&redis_url_string) {
-            Ok(mut parsed_url) => {
-                if !redis_password.is_empty() {
-                    let result = parsed_url.set_password(Some(&redis_password));
-                    if result.is_err() {
-                        return Err("LIVEKIT_REDIS_PASSWORD was set but couldn't be combined with LIVEKIT_REDIS_URL".into());
-                    }
-                }
-                redis_url_string = parsed_url.to_string()
-            }
-            Err(err) => return Err(format!("Could not parse LIVEKIT_REDIS_URL: {}", err)),
-        };
-    }
+        let mut parsed_url = url::Url::parse(&redis_url_string)
+            .map_err(|err| format!("Could not parse LIVEKIT_REDIS_URL: {err}"))?;
+        if !redis_password.is_empty() && parsed_url.set_password(Some(&redis_password)).is_err() {
+            return Err(
+                "LIVEKIT_REDIS_PASSWORD was set but couldn't be combined with LIVEKIT_REDIS_URL"
+                    .into(),
+            );
+        }
+        Some(RedisUrl(parsed_url))
+    };
 
     Ok(Config {
         key,
         secret,
         lk_url,
         skip_verify_tls,
-        full_access_homeservers: full_access_homeservers
-            .replace(',', " ")
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect(),
         lk_jwt_bind,
         sanity_check_interval,
         share_revoke_timeout,
         cs_api_url_overrides,
-        redis_url: redis_url_string,
+        redis_url,
         app_service_config,
+        can_update_own_metadata,
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BindAddresses {
+    Tcp(Vec<String>),
+    Unix(PathBuf),
 }
 
 /// Expands a bind address into the socket addresses to try, in order. A bare
 /// ":port" means "all interfaces": the IPv6 wildcard is tried first (dual
-/// stack on most systems) with the IPv4 wildcard as fallback.
-pub fn bind_addresses(lk_jwt_bind: &str) -> Vec<String> {
+/// stack on most systems) with the IPv4 wildcard as fallback. A value starting
+/// with "/" is the path of a unix socket.
+pub fn bind_addresses(lk_jwt_bind: &str) -> BindAddresses {
+    if lk_jwt_bind.starts_with('/') {
+        return BindAddresses::Unix(PathBuf::from(lk_jwt_bind));
+    }
     match lk_jwt_bind.strip_prefix(':') {
-        Some(port) => vec![format!("[::]:{port}"), format!("0.0.0.0:{port}")],
-        None => vec![lk_jwt_bind.to_owned()],
+        Some(port) => BindAddresses::Tcp(vec![format!("[::]:{port}"), format!("0.0.0.0:{port}")]),
+        None => BindAddresses::Tcp(vec![lk_jwt_bind.to_owned()]),
     }
 }
 
@@ -425,10 +481,10 @@ mod tests {
         }
         let cases = [
             Case {
-                name: "Empty if no env",
+                name: "No env is rejected",
                 registration_file_content: None,
                 extra_env: vec![],
-                expected: Some(AppServiceConfig::default()),
+                expected: None,
             },
             Case {
                 name: "Read from env",
@@ -442,7 +498,33 @@ mod tests {
                     as_token: "as_token_env_pheethiewixohp9eecheeGh".into(),
                     hs_token: "hs_token_env_ahb8eiwae0viey7gee4ieNg".into(),
                     hs_server_name: "example.com".to_owned(),
+                    ..Default::default()
                 }),
+            },
+            Case {
+                name: "Server name is trimmed",
+                registration_file_content: None,
+                extra_env: vec![
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", " example.com \n"),
+                ],
+                expected: Some(AppServiceConfig {
+                    as_token: "as_token_env_pheethiewixohp9eecheeGh".into(),
+                    hs_token: "hs_token_env_ahb8eiwae0viey7gee4ieNg".into(),
+                    hs_server_name: "example.com".to_owned(),
+                    ..Default::default()
+                }),
+            },
+            Case {
+                name: "Blank server name is rejected",
+                registration_file_content: None,
+                extra_env: vec![
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "  "),
+                ],
+                expected: None,
             },
             Case {
                 name: "Read from registration file",
@@ -454,6 +536,7 @@ mod tests {
                     as_token: "as_token_yaml_iethuB2LeLiNuishiaKe".into(),
                     hs_token: "hs_token_yaml_xefaingo4oos6ohla9ph".into(),
                     hs_server_name: "example.com".to_owned(),
+                    ..Default::default()
                 }),
             },
             Case {
@@ -470,6 +553,76 @@ mod tests {
                     as_token: "as_token_yaml_iethuB2LeLiNuishiaKe".into(),
                     hs_token: "hs_token_yaml_xefaingo4oos6ohla9ph".into(),
                     hs_server_name: "example.com".to_owned(),
+                    ..Default::default()
+                }),
+            },
+            Case {
+                name: "Remote publishing defaults to nobody",
+                registration_file_content: None,
+                extra_env: vec![
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
+                ],
+                expected: Some(AppServiceConfig {
+                    as_token: "as_token_env_pheethiewixohp9eecheeGh".into(),
+                    hs_token: "hs_token_env_ahb8eiwae0viey7gee4ieNg".into(),
+                    hs_server_name: "example.com".to_owned(),
+                    remote_can_publish_homeservers: vec![],
+                }),
+            },
+            Case {
+                name: "Remote publishing allowed for everyone by a wildcard",
+                registration_file_content: None,
+                extra_env: vec![
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
+                    ("LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS", "*"),
+                ],
+                expected: Some(AppServiceConfig {
+                    as_token: "as_token_env_pheethiewixohp9eecheeGh".into(),
+                    hs_token: "hs_token_env_ahb8eiwae0viey7gee4ieNg".into(),
+                    hs_server_name: "example.com".to_owned(),
+                    remote_can_publish_homeservers: vec!["*".to_owned()],
+                }),
+            },
+            Case {
+                name: "Remote publishing restricted to listed homeservers",
+                registration_file_content: None,
+                extra_env: vec![
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
+                    (
+                        "LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS",
+                        "bob.com, carol.com",
+                    ),
+                ],
+                expected: Some(AppServiceConfig {
+                    as_token: "as_token_env_pheethiewixohp9eecheeGh".into(),
+                    hs_token: "hs_token_env_ahb8eiwae0viey7gee4ieNg".into(),
+                    hs_server_name: "example.com".to_owned(),
+                    remote_can_publish_homeservers: vec![
+                        "bob.com".to_owned(),
+                        "carol.com".to_owned(),
+                    ],
+                }),
+            },
+            Case {
+                name: "Remote publishing disabled by an empty list",
+                registration_file_content: None,
+                extra_env: vec![
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
+                    ("LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS", ""),
+                ],
+                expected: Some(AppServiceConfig {
+                    as_token: "as_token_env_pheethiewixohp9eecheeGh".into(),
+                    hs_token: "hs_token_env_ahb8eiwae0viey7gee4ieNg".into(),
+                    hs_server_name: "example.com".to_owned(),
+                    remote_can_publish_homeservers: vec![],
                 }),
             },
             Case {
@@ -719,6 +872,16 @@ mod tests {
         }
     }
 
+    /// The app service config that the `test_parse_config` cases set up.
+    fn test_app_service_config() -> AppServiceConfig {
+        AppServiceConfig {
+            as_token: "as_token_env_pheethiewixohp9eecheeGh".to_owned(),
+            hs_token: "hs_token_env_ahb8eiwae0viey7gee4ieNg".to_owned(),
+            hs_server_name: "example.com".to_owned(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_parse_config() {
         struct Case {
@@ -729,25 +892,27 @@ mod tests {
         }
         let cases = [
             Case {
-                name: "Minimal valid config (explicit wildcard)",
+                name: "Minimal valid config",
                 env: vec![
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                 ],
                 want_config: Some(Config {
                     key: "test_key".into(),
                     secret: "test_secret".into(),
                     lk_url: "wss://test.livekit.cloud".into(),
                     skip_verify_tls: false,
-                    full_access_homeservers: vec!["*".into()],
                     lk_jwt_bind: ":8080".into(),
                     sanity_check_interval: Duration::ZERO,
                     share_revoke_timeout: None,
                     cs_api_url_overrides: HashMap::new(),
-                    redis_url: String::new(),
-                    app_service_config: Default::default(),
+                    redis_url: None,
+                    app_service_config: test_app_service_config(),
+                    can_update_own_metadata: false,
                 }),
                 want_err_msg: "",
             },
@@ -757,7 +922,6 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "example.com, test.com"),
                     ("LIVEKIT_JWT_BIND", ":9090"),
                     (
                         "LIVEKIT_INSECURE_SKIP_VERIFY_TLS",
@@ -778,13 +942,13 @@ mod tests {
                     ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
                     ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
                     ("LIVEKIT_HS_SERVER_NAME", "example.com"),
+                    ("LIVEKIT_CAN_UPDATE_OWN_METADATA", "true"),
                 ],
                 want_config: Some(Config {
                     key: "test_key".into(),
                     secret: "test_secret".into(),
                     lk_url: "wss://test.livekit.cloud".into(),
                     skip_verify_tls: true,
-                    full_access_homeservers: vec!["example.com".into(), "test.com".into()],
                     lk_jwt_bind: ":9090".into(),
                     sanity_check_interval: Duration::from_secs(30),
                     share_revoke_timeout: Some(Duration::from_millis(1500)),
@@ -792,12 +956,13 @@ mod tests {
                         "matrix.com".to_owned(),
                         CsApiUrl("https://matrix-client.matrix.com".into()),
                     )]),
-                    redis_url: "redis://:redis_cred_ua5ahg7ahruek4sho6ateeFe@localhost:6379".into(),
-                    app_service_config: AppServiceConfig {
-                        as_token: "as_token_env_pheethiewixohp9eecheeGh".to_owned(),
-                        hs_token: "hs_token_env_ahb8eiwae0viey7gee4ieNg".to_owned(),
-                        hs_server_name: "example.com".to_owned(),
-                    },
+                    redis_url: Some(
+                        "redis://:redis_cred_ua5ahg7ahruek4sho6ateeFe@localhost:6379"
+                            .parse()
+                            .unwrap(),
+                    ),
+                    app_service_config: test_app_service_config(),
+                    can_update_own_metadata: true,
                 }),
                 want_err_msg: "",
             },
@@ -807,7 +972,61 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     ("LIVEKIT_JWT_PORT", "9090"),
+                ],
+                want_config: Some(Config {
+                    key: "test_key".into(),
+                    secret: "test_secret".into(),
+                    lk_url: "wss://test.livekit.cloud".into(),
+                    skip_verify_tls: false,
+                    lk_jwt_bind: ":9090".into(),
+                    sanity_check_interval: Duration::ZERO,
+                    share_revoke_timeout: None,
+                    cs_api_url_overrides: HashMap::new(),
+                    redis_url: None,
+                    app_service_config: test_app_service_config(),
+                    can_update_own_metadata: false,
+                }),
+                want_err_msg: "",
+            },
+            Case {
+                name: "Can update own metadata only enabled by true",
+                env: vec![
+                    ("LIVEKIT_KEY", "test_key"),
+                    ("LIVEKIT_SECRET", "test_secret"),
+                    ("LIVEKIT_URL", "wss://test.livekit.cloud"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
+                    ("LIVEKIT_CAN_UPDATE_OWN_METADATA", "yes"),
+                ],
+                want_config: Some(Config {
+                    key: "test_key".into(),
+                    secret: "test_secret".into(),
+                    lk_url: "wss://test.livekit.cloud".into(),
+                    skip_verify_tls: false,
+                    lk_jwt_bind: ":8080".into(),
+                    sanity_check_interval: Duration::ZERO,
+                    share_revoke_timeout: None,
+                    cs_api_url_overrides: HashMap::new(),
+                    redis_url: None,
+                    app_service_config: test_app_service_config(),
+                    can_update_own_metadata: false,
+                }),
+                want_err_msg: "",
+            },
+            Case {
+                name: "Obsolete LIVEKIT_FULL_ACCESS_HOMESERVERS is ignored",
+                env: vec![
+                    ("LIVEKIT_KEY", "test_key"),
+                    ("LIVEKIT_SECRET", "test_secret"),
+                    ("LIVEKIT_URL", "wss://test.livekit.cloud"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
                 ],
                 want_config: Some(Config {
@@ -815,25 +1034,25 @@ mod tests {
                     secret: "test_secret".into(),
                     lk_url: "wss://test.livekit.cloud".into(),
                     skip_verify_tls: false,
-                    full_access_homeservers: vec!["*".into()],
-                    lk_jwt_bind: ":9090".into(),
+                    lk_jwt_bind: ":8080".into(),
                     sanity_check_interval: Duration::ZERO,
                     share_revoke_timeout: None,
                     cs_api_url_overrides: HashMap::new(),
-                    redis_url: String::new(),
-                    app_service_config: Default::default(),
+                    redis_url: None,
+                    app_service_config: test_app_service_config(),
+                    can_update_own_metadata: false,
                 }),
                 want_err_msg: "",
             },
             Case {
-                name: "Missing LIVEKIT_FULL_ACCESS_HOMESERVERS",
+                name: "Missing app service config rejected",
                 env: vec![
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
                 ],
                 want_config: None,
-                want_err_msg: "LIVEKIT_FULL_ACCESS_HOMESERVERS environment variable must be set to the homeserver(s) you intend to serve — see README for guidance",
+                want_err_msg: APP_SERVICE_CONFIG_MISSING_MSG,
             },
             Case {
                 name: "Missing required config",
@@ -847,9 +1066,11 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     ("LIVEKIT_JWT_BIND", ":9090"),
                     ("LIVEKIT_JWT_PORT", "8080"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
                 ],
                 want_config: None,
                 want_err_msg: "LIVEKIT_JWT_BIND and LIVEKIT_JWT_PORT must not be set together",
@@ -860,14 +1081,11 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
                     ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
                     ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
                 ],
                 want_config: None,
-                want_err_msg: "The app service token(s) (LIVEKIT_AS_TOKEN/LIVEKIT_HS_TOKEN or \
-                    LIVEKIT_AS_REGISTRATION_FILE) and LIVEKIT_HS_SERVER_NAME must either all be \
-                    set or all be left empty",
+                want_err_msg: APP_SERVICE_CONFIG_MISSING_MSG,
             },
             Case {
                 name: "Sanity check interval invalid",
@@ -875,8 +1093,10 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     ("LIVEKIT_SANITY_CHECK_INTERVAL_SECONDS", "not-a-number"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
                 ],
                 want_config: None,
                 want_err_msg: "LIVEKIT_SANITY_CHECK_INTERVAL_SECONDS must be a non-negative integer, got \"not-a-number\"",
@@ -887,21 +1107,23 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     ("LIVEKIT_SANITY_CHECK_INTERVAL_SECONDS", "0"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
                 ],
                 want_config: Some(Config {
                     key: "test_key".into(),
                     secret: "test_secret".into(),
                     lk_url: "wss://test.livekit.cloud".into(),
                     skip_verify_tls: false,
-                    full_access_homeservers: vec!["*".into()],
                     lk_jwt_bind: ":8080".into(),
                     sanity_check_interval: Duration::ZERO,
                     share_revoke_timeout: None,
                     cs_api_url_overrides: HashMap::new(),
-                    redis_url: String::new(),
-                    app_service_config: Default::default(),
+                    redis_url: None,
+                    app_service_config: test_app_service_config(),
+                    can_update_own_metadata: false,
                 }),
                 want_err_msg: "",
             },
@@ -911,8 +1133,10 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     ("LIVEKIT_SANITY_CHECK_INTERVAL_SECONDS", "-1"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
                 ],
                 want_config: None,
                 want_err_msg: "LIVEKIT_SANITY_CHECK_INTERVAL_SECONDS must be a non-negative integer, got \"-1\"",
@@ -923,7 +1147,9 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     ("LIVEKIT_REDIS_URL", "redis://localhost:6379"),
                 ],
                 want_config: Some(Config {
@@ -931,13 +1157,13 @@ mod tests {
                     secret: "test_secret".into(),
                     lk_url: "wss://test.livekit.cloud".into(),
                     skip_verify_tls: false,
-                    full_access_homeservers: vec!["*".into()],
                     lk_jwt_bind: ":8080".into(),
                     sanity_check_interval: Duration::ZERO,
                     share_revoke_timeout: None,
                     cs_api_url_overrides: HashMap::new(),
-                    redis_url: "redis://localhost:6379".to_owned(),
-                    app_service_config: Default::default(),
+                    redis_url: Some("redis://localhost:6379".parse().unwrap()),
+                    app_service_config: test_app_service_config(),
+                    can_update_own_metadata: false,
                 }),
                 want_err_msg: "",
             },
@@ -947,7 +1173,9 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     (
                         "LIVEKIT_REDIS_URL",
                         "redis://:redis_cred_ua5ahg7ahruek4sho6ateeFe@localhost:6379",
@@ -958,14 +1186,17 @@ mod tests {
                     secret: "test_secret".into(),
                     lk_url: "wss://test.livekit.cloud".into(),
                     skip_verify_tls: false,
-                    full_access_homeservers: vec!["*".into()],
                     lk_jwt_bind: ":8080".into(),
                     sanity_check_interval: Duration::ZERO,
                     share_revoke_timeout: None,
                     cs_api_url_overrides: HashMap::new(),
-                    redis_url: "redis://:redis_cred_ua5ahg7ahruek4sho6ateeFe@localhost:6379"
-                        .to_owned(),
-                    app_service_config: Default::default(),
+                    redis_url: Some(
+                        "redis://:redis_cred_ua5ahg7ahruek4sho6ateeFe@localhost:6379"
+                            .parse()
+                            .unwrap(),
+                    ),
+                    app_service_config: test_app_service_config(),
+                    can_update_own_metadata: false,
                 }),
                 want_err_msg: "",
             },
@@ -975,7 +1206,9 @@ mod tests {
                     ("LIVEKIT_KEY", "test_key"),
                     ("LIVEKIT_SECRET", "test_secret"),
                     ("LIVEKIT_URL", "wss://test.livekit.cloud"),
-                    ("LIVEKIT_FULL_ACCESS_HOMESERVERS", "*"),
+                    ("LIVEKIT_AS_TOKEN", "as_token_env_pheethiewixohp9eecheeGh"),
+                    ("LIVEKIT_HS_TOKEN", "hs_token_env_ahb8eiwae0viey7gee4ieNg"),
+                    ("LIVEKIT_HS_SERVER_NAME", "example.com"),
                     ("LIVEKIT_REDIS_URL", "not-a-url"),
                 ],
                 want_config: None,
@@ -1015,9 +1248,59 @@ mod tests {
     }
 
     #[test]
+    fn test_redis_url_redacts_password() {
+        for (input, want) in [
+            ("redis://localhost:6379", "redis://localhost:6379"),
+            (
+                "redis://:secret@localhost:6379",
+                "redis://:REDACTED@localhost:6379",
+            ),
+            (
+                "rediss://user:secret@localhost:6379/0",
+                "rediss://user:REDACTED@localhost:6379/0",
+            ),
+            ("redis://user@localhost:6379", "redis://user@localhost:6379"),
+        ] {
+            let url: RedisUrl = input.parse().unwrap();
+            assert_eq!(url.to_string(), want, "Display of {input:?}");
+            assert_eq!(
+                format!("{url:?}"),
+                format!("{want:?}"),
+                "Debug of {input:?}"
+            );
+            assert_eq!(url.expose(), input, "expose of {input:?}");
+        }
+
+        // The whole config must be safe to print as well.
+        let url: RedisUrl = "redis://:supersecret@localhost:6379".parse().unwrap();
+        let config = Config {
+            key: String::new(),
+            secret: String::new(),
+            lk_url: String::new(),
+            skip_verify_tls: false,
+            lk_jwt_bind: String::new(),
+            sanity_check_interval: Duration::ZERO,
+            share_revoke_timeout: None,
+            cs_api_url_overrides: HashMap::new(),
+            redis_url: Some(url),
+            app_service_config: Default::default(),
+            can_update_own_metadata: false,
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("supersecret"), "password leaked: {debug}");
+        assert!(debug.contains("REDACTED"), "unexpected Debug: {debug}");
+    }
+
+    #[test]
     fn test_bind_addresses() {
-        assert_eq!(bind_addresses(":8080"), vec!["[::]:8080", "0.0.0.0:8080"]);
-        assert_eq!(bind_addresses("127.0.0.1:9090"), vec!["127.0.0.1:9090"]);
-        assert_eq!(bind_addresses("[::1]:9090"), vec!["[::1]:9090"]);
+        let tcp =
+            |addrs: &[&str]| BindAddresses::Tcp(addrs.iter().map(|a| a.to_string()).collect());
+        assert_eq!(bind_addresses(":8080"), tcp(&["[::]:8080", "0.0.0.0:8080"]));
+        assert_eq!(bind_addresses("127.0.0.1:9090"), tcp(&["127.0.0.1:9090"]));
+        assert_eq!(bind_addresses("[::1]:9090"), tcp(&["[::1]:9090"]));
+        assert_eq!(
+            bind_addresses("/run/lk-jwt-service.sock"),
+            BindAddresses::Unix(PathBuf::from("/run/lk-jwt-service.sock"))
+        );
     }
 }

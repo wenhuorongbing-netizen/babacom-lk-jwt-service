@@ -44,7 +44,7 @@ type GetDelayedEventDelayFn =
 type IsJoinedFn =
     Box<dyn Fn(&CsApiUrl, &str, JoinedSubject<'_>) -> Result<bool, String> + Send + Sync>;
 type RequestGetTokenViaFederationFn = Box<
-    dyn Fn(&CsApiUrl, &str, &GetTokenSsRequest) -> Result<GetTokenSsResponse, FederationTokenError>
+    dyn Fn(&CsApiUrl, &str, &GetTokenCsRequest) -> Result<GetTokenSsResponse, FederationTokenError>
         + Send
         + Sync,
 >;
@@ -131,9 +131,9 @@ impl Deps for HandlerTestDeps {
         cs_api_url: &CsApiUrl,
         delay_id: &str,
         action: DelayEventAction,
-        identity: Option<AppServiceIdentity<'_>>,
+        identity: AppServiceIdentity<'_>,
     ) -> Result<u16, ActionError> {
-        let (as_token, user_id) = identity.map_or(("", ""), |i| (i.as_token, i.user_id));
+        let (as_token, user_id) = (identity.as_token, identity.user_id);
         match &self.execute_delayed_event_action_fn {
             Some(f) => f(cs_api_url, delay_id, action, as_token, user_id),
             None => panic!("execute_delayed_event_action not mocked in HandlerTestDeps"),
@@ -176,11 +176,11 @@ impl Deps for HandlerTestDeps {
         &self,
         own_cs_api_url: &CsApiUrl,
         _as_token: &str,
-        destination: &str,
-        req: &GetTokenSsRequest,
+        _user_id: &str,
+        req: &GetTokenCsRequest,
     ) -> Result<GetTokenSsResponse, FederationTokenError> {
         match &self.request_get_token_via_federation_fn {
-            Some(f) => f(own_cs_api_url, destination, req),
+            Some(f) => f(own_cs_api_url, &req.server_name, req),
             None => panic!("request_get_token_via_federation not mocked in HandlerTestDeps"),
         }
     }
@@ -201,8 +201,7 @@ fn execute_delayed_event_action_ok() -> Option<ExecuteDelayedEventActionFn> {
     Some(Box::new(|_, _, _, _, _| Ok(200)))
 }
 
-/// The (as_token, user_id) of the first delayed-event management call, both
-/// empty for an unauthenticated call.
+/// The (as_token, user_id) of the first delayed-event management call.
 type CapturedAuth = Arc<Mutex<Option<(String, String)>>>;
 
 /// An execute_delayed_event_action mock that records the authentication of
@@ -258,19 +257,43 @@ fn default_auth() -> LiveKitAuth {
     }
 }
 
-fn new_handler_with(
-    deps: HandlerTestDeps,
-    full_access: &[&str],
-    store: Option<Arc<dyn Store>>,
-) -> Arc<Handler> {
+/// The configuration that test handlers run with by default (the application
+/// service of example.com).
+fn test_app_service_config() -> crate::config::AppServiceConfig {
+    crate::config::AppServiceConfig {
+        as_token: "as_token".into(),
+        hs_token: HS_TOKEN.into(),
+        hs_server_name: "example.com".into(),
+        ..Default::default()
+    }
+}
+
+/// Overrides that resolve the Client-Server API of example.com without
+/// .well-known discovery.
+fn test_cs_api_url_overrides() -> HashMap<String, CsApiUrl> {
+    HashMap::from([(
+        "example.com".to_owned(),
+        CsApiUrl("https://matrix.example.com".into()),
+    )])
+}
+
+/// Lets every user count as joined unless `deps` already mocks `is_joined`.
+fn joined_by_default(mut deps: HandlerTestDeps) -> HandlerTestDeps {
+    if deps.is_joined_fn.is_none() {
+        deps.is_joined_fn = is_joined_ok(true);
+    }
+    deps
+}
+
+fn new_handler_with(deps: HandlerTestDeps, store: Option<Arc<dyn Store>>) -> Arc<Handler> {
     Handler::new(
         default_auth(),
-        full_access.iter().map(|s| s.to_string()).collect(),
-        Default::default(),
+        test_app_service_config(),
+        false,
         Duration::ZERO, // sanity check interval disabled
-        HashMap::new(),
+        test_cs_api_url_overrides(),
         store,
-        Arc::new(deps),
+        Arc::new(joined_by_default(deps)),
     )
 }
 
@@ -278,27 +301,45 @@ const HS_TOKEN: &str = "hs_token";
 const LIVEKIT_URL: &str = "wss://lk.local";
 
 /// Creates a Handler configured for testing /get_token, with example.com as
-/// the only full-access homeserver.
+/// the configured homeserver.
 fn new_get_token_handler(deps: HandlerTestDeps) -> Arc<Handler> {
+    new_get_token_handler_with(deps, false)
+}
+
+/// Like new_get_token_handler, but with a configurable
+/// can_update_own_metadata flag.
+fn new_get_token_handler_with(
+    deps: HandlerTestDeps,
+    can_update_own_metadata: bool,
+) -> Arc<Handler> {
     Handler::new(
         LiveKitAuth {
             key: "key".into(),
             secret: "secret".into(),
             lk_url: LIVEKIT_URL.into(),
         },
-        vec!["example.com".into()],
-        Default::default(),
+        test_app_service_config(),
+        can_update_own_metadata,
         Duration::ZERO,
-        HashMap::new(),
+        test_cs_api_url_overrides(),
         None,
-        Arc::new(deps),
+        Arc::new(joined_by_default(deps)),
     )
 }
 
 /// Creates a Handler configured for testing the /get_token C-S requests,
 /// running as the application service of example.com. Unless `deps` mocks
 /// `is_joined`, every user counts as joined.
-fn new_get_token_cs_handler(mut deps: HandlerTestDeps) -> Arc<Handler> {
+fn new_get_token_cs_handler(deps: HandlerTestDeps) -> Arc<Handler> {
+    new_get_token_cs_handler_with(deps, false)
+}
+
+/// Like new_get_token_cs_handler, but with a configurable
+/// can_update_own_metadata flag.
+fn new_get_token_cs_handler_with(
+    mut deps: HandlerTestDeps,
+    can_update_own_metadata: bool,
+) -> Arc<Handler> {
     if deps.is_joined_fn.is_none() {
         deps.is_joined_fn = is_joined_ok(true);
     }
@@ -308,12 +349,13 @@ fn new_get_token_cs_handler(mut deps: HandlerTestDeps) -> Arc<Handler> {
             secret: "secret".into(),
             lk_url: LIVEKIT_URL.into(),
         },
-        vec!["example.com".into()],
         crate::config::AppServiceConfig {
             as_token: "as_token".into(),
             hs_token: HS_TOKEN.into(),
             hs_server_name: "example.com".into(),
+            ..Default::default()
         },
+        can_update_own_metadata,
         Duration::ZERO,
         HashMap::new(),
         None,
@@ -325,47 +367,15 @@ fn new_get_token_cs_handler(mut deps: HandlerTestDeps) -> Arc<Handler> {
 fn new_delegate_delayed_leave_handler(deps: HandlerTestDeps) -> Arc<Handler> {
     Handler::new(
         default_auth(),
-        vec!["example.com".into()],
-        Default::default(),
+        test_app_service_config(),
+        false,
         Duration::ZERO,
         HashMap::from([(
             "example.com".to_owned(),
             CsApiUrl("https://matrix.example.com".into()),
         )]),
         None,
-        Arc::new(deps),
-    )
-}
-
-/// Creates a Handler configured for testing delayed leave delegation while
-/// running as the application service of example.com, with other.com as a
-/// further full-access homeserver. Unless `deps` mocks `is_joined`, every
-/// user counts as joined.
-fn new_delegation_app_service_handler(mut deps: HandlerTestDeps) -> Arc<Handler> {
-    if deps.is_joined_fn.is_none() {
-        deps.is_joined_fn = is_joined_ok(true);
-    }
-    Handler::new(
-        default_auth(),
-        vec!["example.com".into(), "other.com".into()],
-        crate::config::AppServiceConfig {
-            as_token: "as_token".into(),
-            hs_token: HS_TOKEN.into(),
-            hs_server_name: "example.com".into(),
-        },
-        Duration::ZERO,
-        HashMap::from([
-            (
-                "example.com".to_owned(),
-                CsApiUrl("https://matrix.example.com".into()),
-            ),
-            (
-                "other.com".to_owned(),
-                CsApiUrl("https://matrix.other.com".into()),
-            ),
-        ]),
-        None,
-        Arc::new(deps),
+        Arc::new(joined_by_default(deps)),
     )
 }
 
@@ -382,12 +392,13 @@ fn new_delegate_delayed_leave_cs_handler(mut deps: HandlerTestDeps) -> Arc<Handl
     }
     Handler::new(
         default_auth(),
-        vec!["example.com".into()],
         crate::config::AppServiceConfig {
             as_token: "as_token".into(),
             hs_token: HS_TOKEN.into(),
             hs_server_name: "example.com".into(),
+            ..Default::default()
         },
+        false,
         Duration::ZERO,
         HashMap::from([(
             "example.com".to_owned(),
@@ -421,7 +432,7 @@ fn parse_jwt_claims(token: &str, secret: &str) -> serde_json::Value {
     let validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
     jsonwebtoken::decode::<serde_json::Value>(
         token,
-        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
+        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()).expect("invalid HMAC secret"),
         &validation,
     )
     .expect("failed to parse JWT")
@@ -429,7 +440,7 @@ fn parse_jwt_claims(token: &str, secret: &str) -> serde_json::Value {
 }
 
 /// A fully populated, valid request. The default homeserver is "example.com"
-/// (matches new_get_token_handler's full-access list).
+/// (matches the homeserver that test handlers are configured for).
 fn valid_sfu_request() -> SfuRequest {
     SfuRequest {
         room_id: "!testRoom:example.com".into(),
@@ -476,11 +487,20 @@ fn marshal_get_token_cs_request(mutate: impl FnOnce(&mut GetTokenCsRequest)) -> 
     serde_json::to_string(&req).expect("failed to marshal request")
 }
 
-/// POSTs to /_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token.
+/// POSTs to /_matrix/client/v1/rtc/livekit/get_token.
 fn post_get_token_cs_request(body: String, header_mxid: &str) -> http::Request<Body> {
+    post_get_token_cs_request_to(GET_TOKEN_CS_PATH, body, header_mxid)
+}
+
+/// POSTs a /get_token C-S request to `path`.
+fn post_get_token_cs_request_to(
+    path: &str,
+    body: String,
+    header_mxid: &str,
+) -> http::Request<Body> {
     http::Request::builder()
         .method("POST")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(path)
         .header("Authorization", format!("Bearer {HS_TOKEN}"))
         .header("X-Matrix-User-Identifier", header_mxid)
         .body(Body::from(body))
@@ -508,11 +528,16 @@ fn marshal_get_token_ss_request(mutate: impl FnOnce(&mut GetTokenSsRequest)) -> 
     serde_json::to_string(&req).expect("failed to marshal request")
 }
 
-/// POSTs to /_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token.
+/// POSTs to /_matrix/federation/v1/rtc/livekit/get_token.
 fn post_get_token_ss_request(body: String, origin: &str) -> http::Request<Body> {
+    post_get_token_ss_request_to(GET_TOKEN_SS_PATH, body, origin)
+}
+
+/// POSTs a /get_token S-S request to `path`.
+fn post_get_token_ss_request_to(path: &str, body: String, origin: &str) -> http::Request<Body> {
     http::Request::builder()
         .method("POST")
-        .uri("/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(path)
         .header("Authorization", format!("Bearer {HS_TOKEN}"))
         .header("X-Matrix-Origin", origin)
         .body(Body::from(body))
@@ -527,12 +552,13 @@ fn new_get_token_ss_handler(deps: HandlerTestDeps) -> Arc<Handler> {
             secret: "secret".into(),
             lk_url: LIVEKIT_URL.into(),
         },
-        vec!["example.com".into()],
         crate::config::AppServiceConfig {
             as_token: "as_token".into(),
             hs_token: HS_TOKEN.into(),
             hs_server_name: "example.com".into(),
+            ..Default::default()
         },
+        false,
         Duration::ZERO,
         HashMap::new(),
         None,
@@ -591,12 +617,20 @@ fn marshal_delegate_delayed_leave_cs_request(
     serde_json::to_string(&req).expect("failed to marshal request")
 }
 
-/// POSTs to
-/// /_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave.
+/// POSTs to /_matrix/client/v1/rtc/livekit/delegate_delayed_leave.
 fn post_delegate_delayed_leave_cs_request(body: String, header_mxid: &str) -> http::Request<Body> {
+    post_delegate_delayed_leave_cs_request_to(DELEGATE_DELAYED_LEAVE_CS_PATH, body, header_mxid)
+}
+
+/// POSTs a delegate_delayed_leave C-S request to `path`.
+fn post_delegate_delayed_leave_cs_request_to(
+    path: &str,
+    body: String,
+    header_mxid: &str,
+) -> http::Request<Body> {
     http::Request::builder()
         .method("POST")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave")
+        .uri(path)
         .header("Authorization", format!("Bearer {HS_TOKEN}"))
         .header("X-Matrix-User-Identifier", header_mxid)
         .body(Body::from(body))
@@ -618,7 +652,7 @@ async fn wait_recovery_done(handler: &Arc<Handler>) {
 
 #[tokio::test]
 async fn test_healthcheck() {
-    let handler = new_handler_with(HandlerTestDeps::default(), &["*"], None);
+    let handler = new_handler_with(HandlerTestDeps::default(), None);
     for method in ["GET", "HEAD"] {
         let req = http::Request::builder()
             .method(method)
@@ -631,44 +665,64 @@ async fn test_healthcheck() {
     handler.close().await;
 }
 
+/// Unknown endpoints are answered with 404 M_UNRECOGNIZED.
+#[tokio::test]
+async fn test_unknown_endpoint_is_unrecognized() {
+    let handler = new_get_token_cs_handler(HandlerTestDeps::default());
+    for path in [
+        "/does-not-exist",
+        "/_matrix/client/v2/rtc/livekit/get_token",
+        "/_matrix/federation/v1/rtc/livekit/unknown",
+    ] {
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&handler, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}: status");
+        let body = body_bytes(resp).await;
+        let matrix_err: MatrixErrorBody =
+            serde_json::from_slice(&body).expect("failed to decode response body");
+        assert_eq!(matrix_err.errcode, "M_UNRECOGNIZED", "{path}: errcode");
+    }
+    handler.close().await;
+}
+
 // ── Handler unit tests ────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn test_is_full_access_user() {
+async fn test_is_local_user() {
     let handler = Handler::new(
         LiveKitAuth {
             key: "testKey".into(),
             secret: "testSecret".into(),
             lk_url: "wss://lk.local:8080/foo".into(),
         },
-        vec!["example.com".into(), "another.example.com".into()],
-        Default::default(),
+        test_app_service_config(),
+        false,
         Duration::ZERO,
-        HashMap::new(),
+        test_cs_api_url_overrides(),
         None,
         Arc::new(HandlerTestDeps::default()),
     );
+    // Only the homeserver that the service is the application service of is
+    // the local one.
     for (server, want) in [
         ("example.com", true),
-        ("another.example.com", true),
-        ("aanother.example.com", false),
+        ("another.example.com", false),
         ("matrix.example.com", false),
+        ("other.com", false),
+        ("*", false),
+        ("", false),
     ] {
         assert_eq!(
-            handler.is_full_access_user(server),
+            handler.is_local_user(server),
             want,
-            "is_full_access_user({server:?})"
+            "is_local_user({server:?})"
         );
     }
     handler.close().await;
-
-    // With the wildcard as only entry, any server is a full-access user.
-    let wildcard_handler = new_handler_with(HandlerTestDeps::default(), &["*"], None);
-    assert!(
-        wildcard_handler.is_full_access_user("other.com"),
-        "expected wildcard to grant full access"
-    );
-    wildcard_handler.close().await;
 }
 
 #[tokio::test]
@@ -679,6 +733,7 @@ async fn test_get_join_token() {
         &LiveKitRoomAlias("testRoom".into()),
         &LiveKitIdentity("testIdentity@example.com".into()),
         true,
+        false,
         false,
     )
     .expect("unexpected error");
@@ -699,10 +754,65 @@ async fn test_get_join_token() {
         serde_json::Value::Bool(true),
         "canPublish must reflect the passed-in flag"
     );
-    assert_eq!(
+    assert_ne!(
         claims["video"]["hidden"],
+        serde_json::Value::Bool(true),
+        "hidden must not be true"
+    );
+    assert_eq!(
+        claims["video"]["canUpdateOwnMetadata"],
         serde_json::Value::Bool(false),
-        "hidden must be false"
+        "canUpdateOwnMetadata must reflect the passed-in flag"
+    );
+    assert_eq!(
+        claims["video"]["canPublishData"],
+        serde_json::Value::Bool(true),
+        "canPublishData must follow canPublish"
+    );
+}
+
+/// canPublishData always follows canPublish.
+#[tokio::test]
+async fn test_get_join_token_can_publish_data() {
+    for can_publish in [true, false] {
+        let token_string = get_join_token(
+            "testKey",
+            "testSecret",
+            &LiveKitRoomAlias("testRoom".into()),
+            &LiveKitIdentity("testIdentity@example.com".into()),
+            can_publish,
+            false,
+            false,
+        )
+        .expect("unexpected error");
+
+        let claims = parse_jwt_claims(&token_string, "testSecret");
+        assert_eq!(
+            claims["video"]["canPublishData"],
+            serde_json::Value::Bool(can_publish),
+            "canPublishData for can_publish={can_publish}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_get_join_token_can_update_own_metadata() {
+    let token_string = get_join_token(
+        "testKey",
+        "testSecret",
+        &LiveKitRoomAlias("testRoom".into()),
+        &LiveKitIdentity("testIdentity@example.com".into()),
+        true,
+        true,
+        false,
+    )
+    .expect("unexpected error");
+
+    let claims = parse_jwt_claims(&token_string, "testSecret");
+    assert_eq!(
+        claims["video"]["canUpdateOwnMetadata"],
+        serde_json::Value::Bool(true),
+        "canUpdateOwnMetadata must reflect the passed-in flag"
     );
 }
 
@@ -715,14 +825,20 @@ async fn test_get_join_token_can_publish_false() {
         &LiveKitIdentity("testIdentity@example.com".into()),
         false,
         false,
+        false,
     )
     .expect("unexpected error");
 
     let claims = parse_jwt_claims(&token_string, "testSecret");
-    assert_ne!(
+    assert_eq!(
         claims["video"]["canPublish"],
-        serde_json::Value::Bool(true),
+        serde_json::Value::Bool(false),
         "canPublish must reflect the passed-in flag"
+    );
+    assert_eq!(
+        claims["video"]["canPublishData"],
+        serde_json::Value::Bool(false),
+        "canPublishData must follow canPublish"
     );
 }
 
@@ -735,6 +851,7 @@ async fn test_get_join_token_restricts_sources_when_share_arbiter_is_enabled() {
             &LiveKitRoomAlias("testRoom".into()),
             &LiveKitIdentity("testIdentity@example.com".into()),
             can_publish,
+            false,
             true,
         )
         .unwrap();
@@ -753,7 +870,7 @@ async fn test_get_join_token_restricts_sources_when_share_arbiter_is_enabled() {
 /// Verifies that close() terminates the loop cleanly.
 #[tokio::test]
 async fn test_handler_close() {
-    let handler = new_handler_with(HandlerTestDeps::default(), &["*"], None);
+    let handler = new_handler_with(HandlerTestDeps::default(), None);
     tokio::time::timeout(Duration::from_secs(3), handler.close())
         .await
         .expect("Handler close() timed out");
@@ -766,7 +883,7 @@ async fn test_handler_add_delayed_event_job() {
         participant_exists_fn: participant_exists_block_until_cancelled(),
         ..Default::default()
     };
-    let handler = new_handler_with(deps, &["example.com"], None);
+    let handler = new_handler_with(deps, None);
 
     handler
         .add_delayed_event_job(DelayedEventJobParams {
@@ -804,7 +921,7 @@ async fn test_handler_loop_no_jobs_left() {
         })),
         ..Default::default()
     };
-    let handler = new_handler_with(deps, &["example.com"], Some(new_in_memory_store()));
+    let handler = new_handler_with(deps, Some(new_in_memory_store()));
 
     let room = LiveKitRoomAlias("loop-test-room".into());
     let identity = LiveKitIdentity("@loopuser:example.com".into());
@@ -869,10 +986,10 @@ async fn test_handler_close_timeout() {
     // its own.
     let (handler, _rx) = Handler::new_without_loop(
         default_auth(),
-        vec!["*".into()],
-        Default::default(),
+        test_app_service_config(),
+        false,
         Duration::ZERO,
-        HashMap::new(),
+        test_cs_api_url_overrides(),
         None,
         Arc::new(HandlerTestDeps::default()),
     );
@@ -901,11 +1018,7 @@ async fn test_handler_close_timeout() {
 /// cancellation branch) when the handler has already been shut down.
 #[tokio::test]
 async fn test_handler_add_delayed_event_job_after_shutdown() {
-    let handler = new_handler_with(
-        HandlerTestDeps::default(),
-        &["*"],
-        Some(new_in_memory_store()),
-    );
+    let handler = new_handler_with(HandlerTestDeps::default(), Some(new_in_memory_store()));
     handler.close().await; // shut down the loop so the handler is cancelled
 
     // Should return the shutdown error without blocking even though the loop
@@ -1082,10 +1195,10 @@ fn new_sfu_webhook_test_handler(key: &str, secret: &str) -> (Arc<Handler>, LoopR
             secret: secret.into(),
             lk_url: String::new(),
         },
-        vec![],
-        Default::default(),
+        test_app_service_config(),
+        false,
         Duration::ZERO,
-        HashMap::new(),
+        test_cs_api_url_overrides(),
         None,
         Arc::new(HandlerTestDeps::default()),
     )
@@ -1248,7 +1361,7 @@ async fn test_handler_loop_all_jobs_closed_on_shutdown() {
         })),
         ..Default::default()
     };
-    let handler = new_handler_with(deps, &["example.com"], Some(new_in_memory_store()));
+    let handler = new_handler_with(deps, Some(new_in_memory_store()));
 
     // Start three jobs in three different rooms — each spawns a lookup task.
     let rooms = ["room-alpha", "room-beta", "room-gamma"];
@@ -1303,7 +1416,7 @@ async fn test_handler_loop_done_ch_cleanup_before_handler_close() {
         })),
         ..Default::default()
     };
-    let handler = new_handler_with(deps, &["example.com"], Some(new_in_memory_store()));
+    let handler = new_handler_with(deps, Some(new_in_memory_store()));
 
     let room = LiveKitRoomAlias("donech-shutdown-room".into());
     let identity = LiveKitIdentity("@user:example.com".into());
@@ -1375,7 +1488,7 @@ async fn test_handler_loop_job_replacement_no_deadlock() {
         participant_exists_fn: participant_exists_block_until_cancelled(),
         ..Default::default()
     };
-    let handler = new_handler_with(deps, &["example.com"], Some(new_in_memory_store()));
+    let handler = new_handler_with(deps, Some(new_in_memory_store()));
 
     let room = LiveKitRoomAlias("replacement-room".into());
     let identity = LiveKitIdentity("@same-user:example.com".into());
@@ -1437,7 +1550,7 @@ async fn test_handler_slow_store_does_not_block_event_routing() {
         })),
         ..Default::default()
     };
-    let handler = new_handler_with(deps, &["example.com"], Some(store));
+    let handler = new_handler_with(deps, Some(store));
 
     let room = LiveKitRoomAlias("slow-store-room".into());
     let identity = LiveKitIdentity("@user:example.com".into());
@@ -1546,7 +1659,7 @@ async fn test_handler_many_jobs_complete_under_event_load() {
         execute_delayed_event_action_fn: execute_delayed_event_action_ok(),
         ..Default::default()
     };
-    let handler = new_handler_with(deps, &["example.com"], Some(store));
+    let handler = new_handler_with(deps, Some(store));
 
     let identity = LiveKitIdentity("@user:example.com".into());
     for i in 0..JOBS {
@@ -1622,7 +1735,7 @@ async fn test_handler_restore_resumes_saved_job() {
                     delay_timeout: Duration::from_secs(30),
                     livekit_room: room.clone(),
                     livekit_identity: identity.clone(),
-                    owner_user_id: String::new(),
+                    owner_user_id: "@user:example.com".into(),
                 },
                 restarted_at: Utc::now(),
             },
@@ -1642,7 +1755,7 @@ async fn test_handler_restore_resumes_saved_job() {
     };
 
     // Kick off the handler.
-    let handler = new_handler_with(deps, &["example.com"], Some(store.clone()));
+    let handler = new_handler_with(deps, Some(store.clone()));
 
     // Wait for startup recovery to complete; our job should still be in the
     // store.
@@ -1705,7 +1818,7 @@ async fn test_handler_restore_purges_expired_jobs() {
                     delay_timeout: Duration::from_secs(1),
                     livekit_room: room.clone(),
                     livekit_identity: identity.clone(),
-                    owner_user_id: String::new(),
+                    owner_user_id: "@user:example.com".into(),
                 },
                 restarted_at: Utc::now() - chrono::Duration::seconds(2),
             },
@@ -1715,13 +1828,99 @@ async fn test_handler_restore_purges_expired_jobs() {
 
     // The default (un-mocked) deps panic when participant_exists or
     // execute_delayed_event_action are called — verifying neither happens.
-    let handler = new_handler_with(
-        HandlerTestDeps::default(),
-        &["example.com"],
-        Some(store.clone()),
-    );
+    let handler = new_handler_with(HandlerTestDeps::default(), Some(store.clone()));
 
     // Wait for startup recovery to complete; our job should have been deleted
+    // from the store.
+    wait_recovery_done(&handler).await;
+    let jobs = store
+        .all_jobs()
+        .await
+        .expect("could not load jobs from store");
+    assert_eq!(jobs.len(), 0, "expected 0 jobs in the store");
+    handler.close().await;
+}
+
+/// Jobs stored without an owner can't be managed through identity assertion
+/// and are dropped on recovery.
+#[tokio::test]
+async fn test_handler_restore_discards_jobs_without_owner() {
+    // Set up the store with an unexpired job that has no owner.
+    let room = LiveKitRoomAlias("test-room".into());
+    let identity = LiveKitIdentity("@user:example.com".into());
+    let key = JobKey {
+        room: room.clone(),
+        identity: identity.clone(),
+    };
+    let store = new_in_memory_store();
+    store
+        .save_job(
+            &key,
+            &StoredJob {
+                params: DelayedEventJobParams {
+                    delay_id: "ownerless-delay-id".into(),
+                    server_name: "example.com".into(),
+                    delay_timeout: Duration::from_secs(30),
+                    livekit_room: room.clone(),
+                    livekit_identity: identity.clone(),
+                    owner_user_id: String::new(),
+                },
+                restarted_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // The default (un-mocked) deps panic when participant_exists or
+    // execute_delayed_event_action are called — verifying neither happens.
+    let handler = new_handler_with(HandlerTestDeps::default(), Some(store.clone()));
+
+    // Wait for startup recovery to complete. Our job should have been deleted
+    // from the store.
+    wait_recovery_done(&handler).await;
+    let jobs = store
+        .all_jobs()
+        .await
+        .expect("could not load jobs from store");
+    assert_eq!(jobs.len(), 0, "expected 0 jobs in the store");
+    handler.close().await;
+}
+
+/// Jobs stored for a homeserver other than the configured one are dropped on
+/// recovery, so that the AS token is never sent to that homeserver.
+#[tokio::test]
+async fn test_handler_restore_discards_jobs_of_another_homeserver() {
+    // Set up the store with an unexpired job of another homeserver.
+    let room = LiveKitRoomAlias("test-room".into());
+    let identity = LiveKitIdentity("@user:other.com".into());
+    let key = JobKey {
+        room: room.clone(),
+        identity: identity.clone(),
+    };
+    let store = new_in_memory_store();
+    store
+        .save_job(
+            &key,
+            &StoredJob {
+                params: DelayedEventJobParams {
+                    delay_id: "other-hs-delay-id".into(),
+                    server_name: "other.com".into(),
+                    delay_timeout: Duration::from_secs(30),
+                    livekit_room: room.clone(),
+                    livekit_identity: identity.clone(),
+                    owner_user_id: "@user:other.com".into(),
+                },
+                restarted_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // The default (un-mocked) deps panic when participant_exists or
+    // execute_delayed_event_action are called — verifying neither happens.
+    let handler = new_handler_with(HandlerTestDeps::default(), Some(store.clone()));
+
+    // Wait for startup recovery to complete. Our job should have been deleted
     // from the store.
     wait_recovery_done(&handler).await;
     let jobs = store
@@ -1742,7 +1941,7 @@ async fn test_handler_restore_gracefully_ignores_store_errors() {
     };
 
     // Kick off the handler with a store that always fails.
-    let handler = new_handler_with(deps, &["example.com"], Some(Arc::new(FailingStore)));
+    let handler = new_handler_with(deps, Some(Arc::new(FailingStore)));
 
     // The handler should still accept new jobs.
     handler
@@ -1769,7 +1968,7 @@ async fn test_handler_restore_gracefully_ignores_missing_store() {
     };
 
     // Kick off the handler without a store.
-    let handler = new_handler_with(deps, &["example.com"], None);
+    let handler = new_handler_with(deps, None);
 
     // The handler should still accept new jobs.
     handler
@@ -1803,7 +2002,7 @@ async fn test_handler_restore_saves_new_jobs() {
     };
 
     // Kick off the handler.
-    let handler = new_handler_with(deps, &["example.com"], Some(store.clone()));
+    let handler = new_handler_with(deps, Some(store.clone()));
 
     // Wait for startup recovery to complete; the store should be empty.
     wait_recovery_done(&handler).await;
@@ -1919,7 +2118,7 @@ async fn test_handle_get_token_invalid_json() {
     handler.close().await;
 }
 
-/// Verifies the full-access happy-path POST /get_token: a valid request
+/// Verifies the happy-path POST /get_token for a local user: a valid request
 /// produces a 200 SfuResponse, create_livekit_room is invoked, and the JWT's
 /// sub/room claims match the MSC-4195 test vectors. The OpenID exchange and
 /// LiveKit room creation are mocked.
@@ -1954,7 +2153,7 @@ async fn test_handle_get_token_success() {
     assert_eq!(resp.status(), StatusCode::OK, "status");
     assert!(
         create_called.load(std::sync::atomic::Ordering::SeqCst),
-        "expected create_livekit_room to be called for full-access user"
+        "expected create_livekit_room to be called for local user"
     );
 
     let body = body_bytes(resp).await;
@@ -1980,10 +2179,85 @@ async fn test_handle_get_token_success() {
     );
     assert_eq!(
         claims["video"]["canUpdateOwnMetadata"],
-        serde_json::Value::Bool(true),
+        serde_json::Value::Bool(false),
         "canUpdateOwnMetadata"
     );
     handler.close().await;
+}
+
+/// Verifies that the handler's can_update_own_metadata setting is reflected in
+/// the canUpdateOwnMetadata claim of the JWT minted by POST /get_token.
+#[tokio::test]
+async fn test_handle_get_token_can_update_own_metadata() {
+    const CLAIMED_USER_ID: &str = "@alice:example.com";
+
+    for can_update_own_metadata in [false, true] {
+        let deps = HandlerTestDeps {
+            exchange_openid_userinfo_fn: exchange_openid_userinfo_ok(CLAIMED_USER_ID),
+            create_livekit_room_fn: Some(Box::new(|_, _, _| Ok(()))),
+            ..Default::default()
+        };
+        let handler = new_get_token_handler_with(deps, can_update_own_metadata);
+
+        let body = marshal_sfu_request(|r| {
+            r.openid_token.matrix_server_name = "example.com".into();
+            r.member.claimed_user_id = CLAIMED_USER_ID.into();
+        });
+        let resp = send_request(&handler, post_json("/get_token", body)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "status");
+
+        let body = body_bytes(resp).await;
+        let sfu_response: SfuResponse =
+            serde_json::from_slice(&body).expect("failed to decode response body");
+        let claims = parse_jwt_claims(&sfu_response.jwt, &handler.livekit_auth.secret);
+        assert_eq!(
+            claims["video"]["canUpdateOwnMetadata"],
+            serde_json::Value::Bool(can_update_own_metadata),
+            "canUpdateOwnMetadata"
+        );
+        handler.close().await;
+    }
+}
+
+/// Verifies that the canPublishData claim of the JWT minted by POST /get_token
+/// follows canPublish. Users of the local homeserver get both, users of
+/// other homeservers get neither.
+#[tokio::test]
+async fn test_handle_get_token_can_publish_data() {
+    for (claimed_user_id, server_name, want) in [
+        ("@alice:example.com", "example.com", true),
+        ("@bob:remote.example.org", "remote.example.org", false),
+    ] {
+        let deps = HandlerTestDeps {
+            exchange_openid_userinfo_fn: exchange_openid_userinfo_ok(claimed_user_id),
+            create_livekit_room_fn: Some(Box::new(|_, _, _| Ok(()))),
+            ..Default::default()
+        };
+        let handler = new_get_token_handler(deps);
+
+        let body = marshal_sfu_request(|r| {
+            r.openid_token.matrix_server_name = server_name.into();
+            r.member.claimed_user_id = claimed_user_id.into();
+        });
+        let resp = send_request(&handler, post_json("/get_token", body)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{server_name}: status");
+
+        let body = body_bytes(resp).await;
+        let sfu_response: SfuResponse =
+            serde_json::from_slice(&body).expect("failed to decode response body");
+        let claims = parse_jwt_claims(&sfu_response.jwt, &handler.livekit_auth.secret);
+        assert_eq!(
+            claims["video"]["canPublish"],
+            serde_json::Value::Bool(want),
+            "{server_name}: canPublish"
+        );
+        assert_eq!(
+            claims["video"]["canPublishData"],
+            serde_json::Value::Bool(want),
+            "{server_name}: canPublishData"
+        );
+        handler.close().await;
+    }
 }
 
 /// Verifies that a mismatch between the OpenID-validated sub and the
@@ -2050,31 +2324,31 @@ async fn test_handle_get_token_malformed_sub() {
     handler.close().await;
 }
 
-/// Verifies that a request from a homeserver that is not on the full-access
-/// list, with delayed-event delegation params, returns 400 / M_BAD_JSON.
-/// Delegation is gated on full-access; restricted users may join existing
-/// rooms but not delegate delayed-event handling.
+/// Verifies that a request from a homeserver other than the configured one
+/// with delayed-event delegation params returns 400 / M_BAD_JSON. Delegation
+/// is restricted to local users. Remote users may join existing rooms but
+/// not delegate delayed-event handling.
 #[tokio::test]
-async fn test_handle_get_token_restricted_user() {
+async fn test_handle_get_token_remote_user() {
     let deps = HandlerTestDeps {
-        exchange_openid_userinfo_fn: exchange_openid_userinfo_ok("@user:restricted.com"),
+        exchange_openid_userinfo_fn: exchange_openid_userinfo_ok("@user:remote.com"),
         ..Default::default()
     };
-    // new_get_token_handler configures full access only for example.com.
+    // new_get_token_handler configures example.com as the local server.
     let handler = new_get_token_handler(deps);
     let body = marshal_sfu_request(|r| {
-        r.member.claimed_user_id = "@user:restricted.com".into();
-        r.openid_token.matrix_server_name = "restricted.com".into(); // not in full-access list
-        // Delegation params trigger the restricted-user reject path.
+        r.member.claimed_user_id = "@user:remote.com".into();
+        r.openid_token.matrix_server_name = "remote.com".into(); // not the configured homeserver
+        // Delegation params trigger the remote-user reject path.
         r.delay_id = "delay-id".into();
         r.delay_timeout = 30000; // 30 s in ms
-        r.delay_cs_api_url = "https://restricted.com".into();
+        r.delay_cs_api_url = "https://remote.com".into();
     });
     let resp = send_request(&handler, post_json("/get_token", body)).await;
     assert_eq!(
         resp.status(),
         StatusCode::BAD_REQUEST,
-        "expected 400 for restricted user requesting delegation"
+        "expected 400 for remote user requesting delegation"
     );
     handler.close().await;
 }
@@ -2116,8 +2390,8 @@ async fn test_handle_get_token_cs_api_url_resolution_error() {
     let resp = send_request(&handler, post_json("/get_token", body)).await;
     assert_eq!(
         resp.status(),
-        StatusCode::BAD_REQUEST,
-        "expected 400 when CS API URL resolution fails"
+        StatusCode::BAD_GATEWAY,
+        "expected 502 when CS API URL resolution fails"
     );
     handler.close().await;
 }
@@ -2150,12 +2424,12 @@ async fn test_process_sfu_request() {
     };
     for tc in [
         Case {
-            name: "Full access — all OK",
+            name: "Local user — all OK",
             expect_create_room: true,
             ..base
         },
         Case {
-            name: "Restricted — all OK",
+            name: "Remote user — all OK",
             matrix_id: "@user:other.com",
             claimed_matrix_id: "@user:other.com",
             ..base
@@ -2239,12 +2513,12 @@ async fn test_process_sfu_request() {
                 secret: "secret".into(),
                 lk_url: "wss://lk.local:8080/foo".into(),
             },
-            vec!["example.com".into()],
-            Default::default(),
+            test_app_service_config(),
+            false,
             Duration::ZERO,
-            HashMap::new(),
+            test_cs_api_url_overrides(),
             None,
-            Arc::new(deps),
+            Arc::new(joined_by_default(deps)),
         );
         let req = SfuRequest {
             room_id: "!room:example.com".into(),
@@ -2297,13 +2571,11 @@ fn delegation_deps(
     }
 }
 
-/// When running as the application service of the requesting user's
-/// homeserver, a /get_token delegation asserts the OpenID-verified user's
+/// A /get_token delegation asserts the OpenID-verified user's
 /// identity on the job's delayed-event management calls.
 #[tokio::test]
 async fn test_process_sfu_request_delegation_asserts_identity_for_local_user() {
     let (captured, execute_delayed_event_action_fn) = execute_delayed_event_action_capturing_auth();
-    // Runs as the application service of example.com.
     let handler = new_get_token_cs_handler(delegation_deps(
         "@user:example.com",
         execute_delayed_event_action_fn,
@@ -2344,7 +2616,6 @@ async fn test_process_sfu_request_delegation_asserts_identity_for_local_user() {
 #[tokio::test]
 async fn test_process_legacy_sfu_request_delegation_asserts_identity_for_local_user() {
     let (captured, execute_delayed_event_action_fn) = execute_delayed_event_action_capturing_auth();
-    // Runs as the application service of example.com.
     let handler = new_get_token_cs_handler(delegation_deps(
         "@user:example.com",
         execute_delayed_event_action_fn,
@@ -2376,77 +2647,6 @@ async fn test_process_legacy_sfu_request_delegation_asserts_identity_for_local_u
     handler.close().await;
 }
 
-/// The application service holds no credential for other homeservers, so a
-/// /get_token delegation by a user of another full-access homeserver keeps
-/// its management calls unauthenticated: the as_token never goes there.
-#[tokio::test]
-async fn test_process_sfu_request_delegation_remote_user_stays_unauthenticated() {
-    let (captured, execute_delayed_event_action_fn) = execute_delayed_event_action_capturing_auth();
-    let handler = new_delegation_app_service_handler(delegation_deps(
-        "@user:other.com",
-        execute_delayed_event_action_fn,
-    ));
-    let req = SfuRequest {
-        room_id: "!room:example.com".into(),
-        slot_id: "m.call#ROOM".into(),
-        openid_token: OpenIdTokenType {
-            access_token: "token".into(),
-            matrix_server_name: "other.com".into(),
-            ..Default::default()
-        },
-        member: MatrixRtcMemberType {
-            id: "member-id".into(),
-            claimed_user_id: "@user:other.com".into(),
-            claimed_device_id: "device-id".into(),
-        },
-        delay_id: "syd_delay123".into(),
-        delay_timeout: 30000,
-        ..Default::default()
-    };
-
-    handler
-        .process_sfu_request(&req)
-        .await
-        .expect("unexpected error");
-
-    let (as_token, user_id) = wait_for_captured_auth(&captured).await;
-    assert_eq!(as_token, "", "expected no as_token");
-    assert_eq!(user_id, "", "expected no user_id");
-    handler.close().await;
-}
-
-/// Same as above for the deprecated /sfu/get endpoint.
-#[tokio::test]
-async fn test_process_legacy_sfu_request_delegation_remote_user_stays_unauthenticated() {
-    let (captured, execute_delayed_event_action_fn) = execute_delayed_event_action_capturing_auth();
-    let handler = new_delegation_app_service_handler(delegation_deps(
-        "@user:other.com",
-        execute_delayed_event_action_fn,
-    ));
-    let req = LegacySfuRequest {
-        room: "!room:example.com".into(),
-        openid_token: OpenIdTokenType {
-            access_token: "token".into(),
-            matrix_server_name: "other.com".into(),
-            ..Default::default()
-        },
-        device_id: "device-id".into(),
-        delay_id: "syd_delay123".into(),
-        delay_timeout: 30000,
-        ..Default::default()
-    };
-
-    handler
-        .process_legacy_sfu_request(&req)
-        .await
-        .expect("unexpected error");
-
-    let (as_token, user_id) = wait_for_captured_auth(&captured).await;
-    assert_eq!(as_token, "", "expected no as_token");
-    assert_eq!(user_id, "", "expected no user_id");
-    handler.close().await;
-}
-
 // ── /rtc/livekit/get_token C-S endpoint ─────────────────────────────
 
 /// Non-POST/OPTIONS requests return 405.
@@ -2456,7 +2656,7 @@ async fn test_handle_get_token_cs_method_not_allowed() {
     for method in ["GET", "PUT", "DELETE", "PATCH"] {
         let req = http::Request::builder()
             .method(method)
-            .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token")
+            .uri(GET_TOKEN_CS_PATH)
             .body(Body::empty())
             .unwrap();
         let resp = send_request(&handler, req).await;
@@ -2475,7 +2675,7 @@ async fn test_handle_get_token_cs_options() {
     let handler = new_get_token_cs_handler(HandlerTestDeps::default());
     let req = http::Request::builder()
         .method("OPTIONS")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(GET_TOKEN_CS_PATH)
         .body(Body::empty())
         .unwrap();
     let resp = send_request(&handler, req).await;
@@ -2507,7 +2707,7 @@ async fn test_handle_get_token_cs_missing_hs_token() {
     let body = marshal_get_token_cs_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(GET_TOKEN_CS_PATH)
         .header("X-Matrix-User-Identifier", GET_TOKEN_CS_MXID)
         .body(Body::from(body))
         .unwrap();
@@ -2527,7 +2727,7 @@ async fn test_handle_get_token_cs_wrong_hs_token() {
     let body = marshal_get_token_cs_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(GET_TOKEN_CS_PATH)
         .header("Authorization", "Bearer wrong_token")
         .header("X-Matrix-User-Identifier", GET_TOKEN_CS_MXID)
         .body(Body::from(body))
@@ -2541,20 +2741,140 @@ async fn test_handle_get_token_cs_wrong_hs_token() {
     handler.close().await;
 }
 
-/// A valid request produces a 200 response.
+/// A valid request produces a 200 response on both the stable and the
+/// unstable path.
 #[tokio::test]
 async fn test_handle_get_token_cs_success() {
-    let create_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let create_called_clone = create_called.clone();
+    for path in [GET_TOKEN_CS_PATH, GET_TOKEN_CS_UNSTABLE_PATH] {
+        let create_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let create_called_clone = create_called.clone();
+        let deps = HandlerTestDeps {
+            resolve_cs_api_url_fn: Some(Box::new(|_| {
+                Ok(CsApiUrl("https://matrix.example.com".into()))
+            })),
+            is_joined_fn: is_joined_ok(true),
+            create_livekit_room_fn: Some(Box::new(move |_, _, _| {
+                create_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let handler = new_get_token_cs_handler(deps);
+
+        let body = marshal_get_token_cs_request(|_| {});
+        let resp = send_request(
+            &handler,
+            post_get_token_cs_request_to(path, body, GET_TOKEN_CS_MXID),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}: status");
+        assert!(
+            create_called.load(std::sync::atomic::Ordering::SeqCst),
+            "{path}: expected create_livekit_room to be called for local user"
+        );
+
+        let body = body_bytes(resp).await;
+        let response: GetTokenCsResponse =
+            serde_json::from_slice(&body).expect("failed to decode response body");
+        assert!(
+            !response.jwt.is_empty(),
+            "{path}: expected JWT to be non-empty"
+        );
+
+        let claims = parse_jwt_claims(&response.jwt, &handler.livekit_auth.secret);
+        assert_ne!(
+            claims["video"]["hidden"],
+            serde_json::Value::Bool(true),
+            "hidden must not be true"
+        );
+        handler.close().await;
+    }
+}
+
+/// Both spellings of the `m.call` room slot mint a token for the same LiveKit
+/// room, which is the one the legacy `/sfu/get` endpoint uses too.
+#[tokio::test]
+async fn test_handle_get_token_cs_m_call_room_slot_spellings() {
+    const MATRIX_ROOM: &str = "!room:example.com";
+    let want_room = livekit_room_alias_for(MATRIX_ROOM, crate::helper::M_CALL_ROOM_SLOT_ID).0;
+
+    for slot_id in ["m.call#room", "m.call#ROOM"] {
+        let deps = HandlerTestDeps {
+            resolve_cs_api_url_fn: Some(Box::new(|_| {
+                Ok(CsApiUrl("https://matrix.example.com".into()))
+            })),
+            is_joined_fn: is_joined_ok(true),
+            create_livekit_room_fn: Some(Box::new(|_, _, _| Ok(()))),
+            ..Default::default()
+        };
+        let handler = new_get_token_cs_handler(deps);
+
+        let body = marshal_get_token_cs_request(|r| {
+            r.room_id = MATRIX_ROOM.into();
+            r.slot_id = slot_id.into();
+        });
+        let resp = send_request(
+            &handler,
+            post_get_token_cs_request_to(GET_TOKEN_CS_PATH, body, GET_TOKEN_CS_MXID),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{slot_id}: status");
+
+        let body = body_bytes(resp).await;
+        let response: GetTokenCsResponse =
+            serde_json::from_slice(&body).expect("failed to decode response body");
+        let claims = parse_jwt_claims(&response.jwt, &handler.livekit_auth.secret);
+        assert_eq!(
+            claims["video"]["room"],
+            serde_json::Value::String(want_room.clone()),
+            "{slot_id}: room"
+        );
+        handler.close().await;
+    }
+}
+
+/// The handler's can_update_own_metadata setting is reflected in the
+/// canUpdateOwnMetadata claim of the minted JWT.
+#[tokio::test]
+async fn test_handle_get_token_cs_can_update_own_metadata() {
+    for can_update_own_metadata in [false, true] {
+        let deps = HandlerTestDeps {
+            resolve_cs_api_url_fn: Some(Box::new(|_| {
+                Ok(CsApiUrl("https://matrix.example.com".into()))
+            })),
+            is_joined_fn: is_joined_ok(true),
+            create_livekit_room_fn: Some(Box::new(|_, _, _| Ok(()))),
+            ..Default::default()
+        };
+        let handler = new_get_token_cs_handler_with(deps, can_update_own_metadata);
+
+        let body = marshal_get_token_cs_request(|_| {});
+        let resp = send_request(&handler, post_get_token_cs_request(body, GET_TOKEN_CS_MXID)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "status");
+
+        let body = body_bytes(resp).await;
+        let response: GetTokenCsResponse =
+            serde_json::from_slice(&body).expect("failed to decode response body");
+        let claims = parse_jwt_claims(&response.jwt, &handler.livekit_auth.secret);
+        assert_eq!(
+            claims["video"]["canUpdateOwnMetadata"],
+            serde_json::Value::Bool(can_update_own_metadata),
+            "canUpdateOwnMetadata"
+        );
+        handler.close().await;
+    }
+}
+
+/// The minted JWT grants canPublishData, since local users may always publish
+/// and canPublishData follows canPublish.
+#[tokio::test]
+async fn test_handle_get_token_cs_can_publish_data() {
     let deps = HandlerTestDeps {
         resolve_cs_api_url_fn: Some(Box::new(|_| {
             Ok(CsApiUrl("https://matrix.example.com".into()))
         })),
         is_joined_fn: is_joined_ok(true),
-        create_livekit_room_fn: Some(Box::new(move |_, _, _| {
-            create_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        })),
+        create_livekit_room_fn: Some(Box::new(|_, _, _| Ok(()))),
         ..Default::default()
     };
     let handler = new_get_token_cs_handler(deps);
@@ -2562,21 +2882,20 @@ async fn test_handle_get_token_cs_success() {
     let body = marshal_get_token_cs_request(|_| {});
     let resp = send_request(&handler, post_get_token_cs_request(body, GET_TOKEN_CS_MXID)).await;
     assert_eq!(resp.status(), StatusCode::OK, "status");
-    assert!(
-        create_called.load(std::sync::atomic::Ordering::SeqCst),
-        "expected create_livekit_room to be called for full-access user"
-    );
 
     let body = body_bytes(resp).await;
     let response: GetTokenCsResponse =
         serde_json::from_slice(&body).expect("failed to decode response body");
-    assert!(!response.jwt.is_empty(), "expected JWT to be non-empty");
-
     let claims = parse_jwt_claims(&response.jwt, &handler.livekit_auth.secret);
     assert_eq!(
-        claims["video"]["hidden"],
-        serde_json::Value::Bool(false),
-        "hidden must be false"
+        claims["video"]["canPublish"],
+        serde_json::Value::Bool(true),
+        "canPublish"
+    );
+    assert_eq!(
+        claims["video"]["canPublishData"],
+        serde_json::Value::Bool(true),
+        "canPublishData"
     );
     handler.close().await;
 }
@@ -2614,7 +2933,7 @@ async fn test_handle_get_token_cs_identity_from_header_and_member_id() {
     assert_eq!(resp.status(), StatusCode::OK, "expected 200");
     assert!(
         create_called.load(std::sync::atomic::Ordering::SeqCst),
-        "expected create_livekit_room to be called for full-access user"
+        "expected create_livekit_room to be called for local user"
     );
     handler.close().await;
 }
@@ -2874,7 +3193,7 @@ async fn test_handle_get_token_cs_missing_header() {
     let body = marshal_get_token_cs_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(GET_TOKEN_CS_PATH)
         .header("Authorization", format!("Bearer {HS_TOKEN}"))
         .body(Body::from(body))
         .unwrap();
@@ -3186,12 +3505,13 @@ async fn test_process_get_token_cs_request() {
                 secret: "secret".into(),
                 lk_url: LK_URL.into(),
             },
-            vec!["example.com".into()],
             crate::config::AppServiceConfig {
                 as_token: "as_token".into(),
                 hs_token: "hs_token".into(),
                 hs_server_name: "example.com".into(),
+                ..Default::default()
             },
+            false,
             Duration::ZERO,
             HashMap::new(),
             None,
@@ -3245,7 +3565,7 @@ async fn test_handle_get_token_ss_method_not_allowed() {
     for method in ["GET", "PUT", "DELETE", "PATCH"] {
         let req = http::Request::builder()
             .method(method)
-            .uri("/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token")
+            .uri(GET_TOKEN_SS_PATH)
             .body(Body::empty())
             .unwrap();
         let resp = send_request(&handler, req).await;
@@ -3264,7 +3584,7 @@ async fn test_handle_get_token_ss_options() {
     let handler = new_get_token_ss_handler(HandlerTestDeps::default());
     let req = http::Request::builder()
         .method("OPTIONS")
-        .uri("/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(GET_TOKEN_SS_PATH)
         .body(Body::empty())
         .unwrap();
     let resp = send_request(&handler, req).await;
@@ -3296,7 +3616,7 @@ async fn test_handle_get_token_ss_missing_hs_token() {
     let body = marshal_get_token_ss_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(GET_TOKEN_SS_PATH)
         .header("X-Matrix-Origin", GET_TOKEN_SS_ORIGIN)
         .body(Body::from(body))
         .unwrap();
@@ -3316,7 +3636,7 @@ async fn test_handle_get_token_ss_wrong_hs_token() {
     let body = marshal_get_token_ss_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(GET_TOKEN_SS_PATH)
         .header("Authorization", "Bearer wrong_token")
         .header("X-Matrix-Origin", GET_TOKEN_SS_ORIGIN)
         .body(Body::from(body))
@@ -3337,7 +3657,7 @@ async fn test_handle_get_token_ss_missing_origin_header() {
     let body = marshal_get_token_ss_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token")
+        .uri(GET_TOKEN_SS_PATH)
         .header("Authorization", format!("Bearer {HS_TOKEN}"))
         .body(Body::from(body))
         .unwrap();
@@ -3399,40 +3719,46 @@ async fn test_handle_get_token_ss_url_mismatch() {
     handler.close().await;
 }
 
-/// A valid request produces a 200 response.
+/// A valid request produces a 200 response on both the stable and the
+/// unstable path.
 #[tokio::test]
 async fn test_handle_get_token_ss_success() {
-    let create_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let create_called_clone = create_called.clone();
-    let deps = HandlerTestDeps {
-        resolve_cs_api_url_fn: Some(Box::new(|_| {
-            Ok(CsApiUrl("https://matrix.example.com".into()))
-        })),
-        is_joined_fn: is_joined_ok(true),
-        create_livekit_room_fn: Some(Box::new(move |_, _, _| {
-            create_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        })),
-        ..Default::default()
-    };
-    let handler = new_get_token_ss_handler(deps);
-    let body = marshal_get_token_ss_request(|_| {});
-    let resp = send_request(
-        &handler,
-        post_get_token_ss_request(body, GET_TOKEN_SS_ORIGIN),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK, "status");
-    assert!(
-        create_called.load(std::sync::atomic::Ordering::SeqCst),
-        "expected create_livekit_room to be called for the S-S endpoint"
-    );
+    for path in [GET_TOKEN_SS_PATH, GET_TOKEN_SS_UNSTABLE_PATH] {
+        let create_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let create_called_clone = create_called.clone();
+        let deps = HandlerTestDeps {
+            resolve_cs_api_url_fn: Some(Box::new(|_| {
+                Ok(CsApiUrl("https://matrix.example.com".into()))
+            })),
+            is_joined_fn: is_joined_ok(true),
+            create_livekit_room_fn: Some(Box::new(move |_, _, _| {
+                create_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let handler = new_get_token_ss_handler(deps);
+        let body = marshal_get_token_ss_request(|_| {});
+        let resp = send_request(
+            &handler,
+            post_get_token_ss_request_to(path, body, GET_TOKEN_SS_ORIGIN),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}: status");
+        assert!(
+            create_called.load(std::sync::atomic::Ordering::SeqCst),
+            "{path}: expected create_livekit_room to be called for the S-S endpoint"
+        );
 
-    let body = body_bytes(resp).await;
-    let response: GetTokenSsResponse =
-        serde_json::from_slice(&body).expect("failed to decode response body");
-    assert!(!response.jwt.is_empty(), "expected JWT to be non-empty");
-    handler.close().await;
+        let body = body_bytes(resp).await;
+        let response: GetTokenSsResponse =
+            serde_json::from_slice(&body).expect("failed to decode response body");
+        assert!(
+            !response.jwt.is_empty(),
+            "{path}: expected JWT to be non-empty"
+        );
+        handler.close().await;
+    }
 }
 
 /// If `user_id` does not belong to the origin server, the request is
@@ -3584,7 +3910,11 @@ async fn test_process_get_token_ss_request() {
         is_member: bool,
         is_server_joined: bool,
         fail_join_token: bool,
+        /// The remote-can-publish homeservers the handler is configured with.
+        remote_can_publish: &'static [&'static str],
         expect_create_room: bool,
+        /// Whether the issued token grants publishing.
+        expect_can_publish: bool,
         expect_error: bool,
     }
     let base = Case {
@@ -3597,13 +3927,35 @@ async fn test_process_get_token_ss_request() {
         is_member: true,
         is_server_joined: true,
         fail_join_token: false,
+        remote_can_publish: &["*"],
         expect_create_room: false,
+        expect_can_publish: true,
         expect_error: false,
     };
     for tc in [
         Case {
-            name: "All OK",
+            name: "All OK (any origin may publish with a wildcard)",
             expect_create_room: true,
+            ..base
+        },
+        Case {
+            name: "Listed origin may publish",
+            remote_can_publish: &[ORIGIN_SERVER],
+            expect_create_room: true,
+            ..base
+        },
+        Case {
+            name: "Unlisted origin only subscribes",
+            remote_can_publish: &["someone-else.example.org"],
+            expect_create_room: true,
+            expect_can_publish: false,
+            ..base
+        },
+        Case {
+            name: "Empty list lets nobody publish remotely",
+            remote_can_publish: &[],
+            expect_create_room: true,
+            expect_can_publish: false,
             ..base
         },
         Case {
@@ -3701,12 +4053,17 @@ async fn test_process_get_token_ss_request() {
                 secret: "secret".into(),
                 lk_url: LK_URL.into(),
             },
-            vec!["example.com".into()],
             crate::config::AppServiceConfig {
                 as_token: "as_token".into(),
                 hs_token: "hs_token".into(),
                 hs_server_name: OWN_SERVER.into(),
+                remote_can_publish_homeservers: tc
+                    .remote_can_publish
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
             },
+            false,
             Duration::ZERO,
             HashMap::new(),
             None,
@@ -3730,6 +4087,19 @@ async fn test_process_get_token_ss_request() {
                 "{}: expected non-empty JWT",
                 tc.name
             );
+            let claims = parse_jwt_claims(&result.jwt, "secret");
+            assert_eq!(
+                claims["video"]["canPublish"],
+                serde_json::Value::Bool(tc.expect_can_publish),
+                "{}: canPublish must follow the remote-publish homeservers",
+                tc.name
+            );
+            assert_eq!(
+                claims["video"]["canSubscribe"],
+                serde_json::Value::Bool(true),
+                "{}: canSubscribe must always be granted",
+                tc.name
+            );
         }
         assert_eq!(
             create_called.load(std::sync::atomic::Ordering::SeqCst),
@@ -3748,7 +4118,7 @@ async fn test_process_get_token_ss_request() {
 /// Verifies that OPTIONS /sfu/get returns 200 with the expected CORS headers.
 #[tokio::test]
 async fn test_handle_sfu_get_options() {
-    let handler = new_handler_with(HandlerTestDeps::default(), &["*"], None);
+    let handler = new_handler_with(HandlerTestDeps::default(), None);
     let req = http::Request::builder()
         .method("OPTIONS")
         .uri("/sfu/get")
@@ -3781,7 +4151,7 @@ async fn test_handle_sfu_get_options() {
 /// via LegacySfuRequest::validate.
 #[tokio::test]
 async fn test_handle_sfu_get_missing_params() {
-    let handler = new_handler_with(HandlerTestDeps::default(), &["*"], None);
+    let handler = new_handler_with(HandlerTestDeps::default(), None);
     for test_case in [serde_json::json!({}), serde_json::json!({"room": ""})] {
         let resp = send_request(&handler, post_json("/sfu/get", test_case.to_string())).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "wrong status code");
@@ -3793,10 +4163,10 @@ async fn test_handle_sfu_get_missing_params() {
     handler.close().await;
 }
 
-/// Verifies the full-access happy-path POST /sfu/get: a valid request
+/// Verifies the happy-path POST /sfu/get for a local user: a valid request
 /// produces a 200 SfuResponse, create_livekit_room is invoked, and the JWT's
 /// sub/room claims encode the legacy (pre-Matrix-2.0) identity scheme
-/// (`<sub>:<device>` for sub, hashed (room, "m.call#ROOM") for room).
+/// (`<sub>:<device>` for sub, hashed (room, "m.call#room") for room).
 #[tokio::test]
 async fn test_handle_sfu_get_success() {
     const MATRIX_SERVER_NAME: &str = "example.com";
@@ -3820,12 +4190,12 @@ async fn test_handle_sfu_get_success() {
             secret: "testSecret".into(),
             lk_url: "wss://lk.local:8080/foo".into(),
         },
-        vec![MATRIX_SERVER_NAME.into()],
-        Default::default(),
+        test_app_service_config(),
+        false,
         Duration::ZERO,
-        HashMap::new(),
+        test_cs_api_url_overrides(),
         Some(new_in_memory_store()),
-        Arc::new(deps),
+        Arc::new(joined_by_default(deps)),
     );
 
     let body = serde_json::json!({
@@ -3842,7 +4212,7 @@ async fn test_handle_sfu_get_success() {
     assert_eq!(resp.status(), StatusCode::OK, "status");
     assert!(
         create_called.load(std::sync::atomic::Ordering::SeqCst),
-        "expected create_livekit_room to be called for full-access user"
+        "expected create_livekit_room to be called for a local user"
     );
 
     let body = body_bytes(resp).await;
@@ -3854,7 +4224,7 @@ async fn test_handle_sfu_get_success() {
     let claims = parse_jwt_claims(&sfu_response.jwt, &handler.livekit_auth.secret);
     let want_sub = format!("{CLAIMED_USER_SUB}:{DEVICE_ID}");
     assert_eq!(claims["sub"], serde_json::Value::String(want_sub), "sub");
-    let want_room = livekit_room_alias_for(MATRIX_ROOM, "m.call#ROOM").0;
+    let want_room = livekit_room_alias_for(MATRIX_ROOM, "m.call#room").0;
     assert_eq!(
         claims["video"]["room"],
         serde_json::Value::String(want_room),
@@ -3891,12 +4261,12 @@ async fn test_process_legacy_sfu_request() {
     };
     for tc in [
         Case {
-            name: "Full access — all OK",
+            name: "Local user — all OK",
             expect_create_room: true,
             ..base
         },
         Case {
-            name: "Restricted — all OK",
+            name: "Remote user — all OK",
             matrix_id: "@user:other.com",
             matrix_server_name: "other.com",
             ..base
@@ -3978,12 +4348,12 @@ async fn test_process_legacy_sfu_request() {
                 secret: "secret".into(),
                 lk_url: "wss://lk.local:8080/foo".into(),
             },
-            vec!["example.com".into()],
-            Default::default(),
+            test_app_service_config(),
+            false,
             Duration::ZERO,
-            HashMap::new(),
+            test_cs_api_url_overrides(),
             Some(new_in_memory_store()),
-            Arc::new(deps),
+            Arc::new(joined_by_default(deps)),
         );
         let req = LegacySfuRequest {
             room: "!room:example.com".into(),
@@ -4095,22 +4465,22 @@ async fn test_handle_delegate_delayed_leave_unauthorized_user() {
 }
 
 #[tokio::test]
-async fn test_handle_delegate_delayed_leave_restricted_user() {
+async fn test_handle_delegate_delayed_leave_remote_user() {
     let deps = HandlerTestDeps {
-        exchange_openid_userinfo_fn: exchange_openid_userinfo_ok("@user:restricted.com"),
+        exchange_openid_userinfo_fn: exchange_openid_userinfo_ok("@user:remote.com"),
         ..Default::default()
     };
-    // Handler configured with only "example.com" as full-access.
+    // Only users of the configured homeserver, example.com, may delegate.
     let handler = new_delegate_delayed_leave_handler(deps);
     let body = marshal_delegate_delayed_leave_request(|r| {
-        r.member.claimed_user_id = "@user:restricted.com".into();
-        r.openid_token.matrix_server_name = "restricted.com".into(); // not in full-access list
+        r.member.claimed_user_id = "@user:remote.com".into();
+        r.openid_token.matrix_server_name = "remote.com".into(); // not the configured homeserver
     });
     let resp = send_request(&handler, post_json("/delegate_delayed_leave", body)).await;
     assert_eq!(
         resp.status(),
         StatusCode::FORBIDDEN,
-        "expected 403 for restricted user"
+        "expected 403 for remote user"
     );
     handler.close().await;
 }
@@ -4144,8 +4514,8 @@ async fn test_handle_delegate_delayed_leave_cs_api_url_resolution_error() {
     let resp = send_request(&handler, post_json("/delegate_delayed_leave", body)).await;
     assert_eq!(
         resp.status(),
-        StatusCode::BAD_REQUEST,
-        "expected 400 when CS API URL resolution fails"
+        StatusCode::BAD_GATEWAY,
+        "expected 502 when CS API URL resolution fails"
     );
     handler.close().await;
 }
@@ -4286,8 +4656,7 @@ async fn test_process_delegate_delayed_leave_after_shutdown() {
     assert_eq!(err.errcode, "M_UNKNOWN", "expected M_UNKNOWN");
 }
 
-/// When running as the application service of the requesting user's
-/// homeserver, the scheduled job asserts the OpenID-verified user's identity
+/// The scheduled job asserts the OpenID-verified user's identity
 /// on its delayed-event management calls.
 #[tokio::test]
 async fn test_process_delegate_delayed_leave_asserts_identity_for_local_user() {
@@ -4298,7 +4667,7 @@ async fn test_process_delegate_delayed_leave_asserts_identity_for_local_user() {
         execute_delayed_event_action_fn,
         ..Default::default()
     };
-    let handler = new_delegation_app_service_handler(deps);
+    let handler = new_delegate_delayed_leave_handler(deps);
     let req = valid_delegate_delayed_leave_request();
 
     handler
@@ -4315,34 +4684,6 @@ async fn test_process_delegate_delayed_leave_asserts_identity_for_local_user() {
     handler.close().await;
 }
 
-/// The application service holds no credential for other homeservers, so a
-/// delegation for one of their users keeps its management calls
-/// unauthenticated.
-#[tokio::test]
-async fn test_process_delegate_delayed_leave_remote_user_stays_unauthenticated() {
-    let (captured, execute_delayed_event_action_fn) = execute_delayed_event_action_capturing_auth();
-    let deps = HandlerTestDeps {
-        exchange_openid_userinfo_fn: exchange_openid_userinfo_ok("@user:other.com"),
-        participant_exists_fn: Some(Box::new(|_, _| Box::pin(async { Ok(true) }))),
-        execute_delayed_event_action_fn,
-        ..Default::default()
-    };
-    let handler = new_delegation_app_service_handler(deps);
-    let mut req = valid_delegate_delayed_leave_request();
-    req.openid_token.matrix_server_name = "other.com".into();
-    req.member.claimed_user_id = "@user:other.com".into();
-
-    handler
-        .process_delegate_delayed_leave(&req)
-        .await
-        .expect("unexpected error");
-
-    let (as_token, user_id) = wait_for_captured_auth(&captured).await;
-    assert_eq!(as_token, "", "expected no as_token");
-    assert_eq!(user_id, "", "expected no user_id");
-    handler.close().await;
-}
-
 // ── /rtc/livekit/delegate_delayed_leave C-S endpoint ──────────────────────────
 
 /// Non-POST/OPTIONS requests return 405.
@@ -4352,7 +4693,7 @@ async fn test_handle_delegate_delayed_leave_cs_method_not_allowed() {
     for method in ["GET", "PUT", "DELETE", "PATCH"] {
         let req = http::Request::builder()
             .method(method)
-            .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave")
+            .uri(DELEGATE_DELAYED_LEAVE_CS_PATH)
             .body(Body::empty())
             .unwrap();
         let resp = send_request(&handler, req).await;
@@ -4371,7 +4712,7 @@ async fn test_handle_delegate_delayed_leave_cs_options() {
     let handler = new_delegate_delayed_leave_cs_handler(HandlerTestDeps::default());
     let req = http::Request::builder()
         .method("OPTIONS")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave")
+        .uri(DELEGATE_DELAYED_LEAVE_CS_PATH)
         .body(Body::empty())
         .unwrap();
     let resp = send_request(&handler, req).await;
@@ -4406,7 +4747,7 @@ async fn test_handle_delegate_delayed_leave_cs_missing_hs_token() {
     let body = marshal_delegate_delayed_leave_cs_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave")
+        .uri(DELEGATE_DELAYED_LEAVE_CS_PATH)
         .header("X-Matrix-User-Identifier", DELEGATE_DELAYED_LEAVE_CS_MXID)
         .body(Body::from(body))
         .unwrap();
@@ -4426,7 +4767,7 @@ async fn test_handle_delegate_delayed_leave_cs_wrong_hs_token() {
     let body = marshal_delegate_delayed_leave_cs_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave")
+        .uri(DELEGATE_DELAYED_LEAVE_CS_PATH)
         .header("Authorization", "Bearer wrong_token")
         .header("X-Matrix-User-Identifier", DELEGATE_DELAYED_LEAVE_CS_MXID)
         .body(Body::from(body))
@@ -4447,7 +4788,7 @@ async fn test_handle_delegate_delayed_leave_cs_missing_header() {
     let body = marshal_delegate_delayed_leave_cs_request(|_| {});
     let req = http::Request::builder()
         .method("POST")
-        .uri("/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave")
+        .uri(DELEGATE_DELAYED_LEAVE_CS_PATH)
         .header("Authorization", format!("Bearer {HS_TOKEN}"))
         .body(Body::from(body))
         .unwrap();
@@ -4542,33 +4883,39 @@ async fn test_handle_delegate_delayed_leave_cs_cs_api_url_resolution_error() {
 }
 
 /// A valid request produces a 200 response with an empty JSON object body —
-/// no JWT is returned, differentiating it from /get_token.
+/// no JWT is returned, differentiating it from /get_token. Both the stable and
+/// the unstable path are served.
 #[tokio::test]
 async fn test_handle_delegate_delayed_leave_cs_success() {
-    let deps = HandlerTestDeps {
-        participant_exists_fn: participant_exists_block_until_cancelled(),
-        ..Default::default()
-    };
-    let handler = new_delegate_delayed_leave_cs_handler(deps);
-    let body = marshal_delegate_delayed_leave_cs_request(|_| {});
-    let resp = send_request(
-        &handler,
-        post_delegate_delayed_leave_cs_request(body, DELEGATE_DELAYED_LEAVE_CS_MXID),
-    )
-    .await;
+    for path in [
+        DELEGATE_DELAYED_LEAVE_CS_PATH,
+        DELEGATE_DELAYED_LEAVE_CS_UNSTABLE_PATH,
+    ] {
+        let deps = HandlerTestDeps {
+            participant_exists_fn: participant_exists_block_until_cancelled(),
+            ..Default::default()
+        };
+        let handler = new_delegate_delayed_leave_cs_handler(deps);
+        let body = marshal_delegate_delayed_leave_cs_request(|_| {});
+        let resp = send_request(
+            &handler,
+            post_delegate_delayed_leave_cs_request_to(path, body, DELEGATE_DELAYED_LEAVE_CS_MXID),
+        )
+        .await;
 
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "expected 200 for valid request"
-    );
-    let body = body_bytes(resp).await;
-    assert_eq!(
-        String::from_utf8_lossy(&body).trim(),
-        "{}",
-        "expected empty object in response body"
-    );
-    handler.close().await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "{path}: expected 200 for valid request"
+        );
+        let body = body_bytes(resp).await;
+        assert_eq!(
+            String::from_utf8_lossy(&body).trim(),
+            "{}",
+            "{path}: expected empty object in response body"
+        );
+        handler.close().await;
+    }
 }
 
 // ── process_delegate_delayed_leave_cs unit tests ──────────────────────────────
@@ -4943,44 +5290,6 @@ async fn test_process_delegate_delayed_leave_cs_membership_check_error() {
     handler.close().await;
 }
 
-/// The route is reached through the local homeserver for one of its own
-/// users, so the check does not depend on the full-access homeservers.
-#[tokio::test]
-async fn test_process_delegate_delayed_leave_cs_checks_membership_with_other_full_access_homeservers()
- {
-    let deps = HandlerTestDeps {
-        is_joined_fn: is_joined_ok(false),
-        get_delayed_event_delay_fn: Some(Box::new(|_, _, _, _, _| Ok(Duration::from_secs(30)))),
-        ..Default::default()
-    };
-    let handler = Handler::new(
-        default_auth(),
-        vec!["example.com".into(), "other.com".into()],
-        crate::config::AppServiceConfig {
-            as_token: "as_token".into(),
-            hs_token: HS_TOKEN.into(),
-            hs_server_name: "example.com".into(),
-        },
-        Duration::ZERO,
-        HashMap::from([(
-            "example.com".to_owned(),
-            CsApiUrl("https://matrix.example.com".into()),
-        )]),
-        None,
-        Arc::new(deps),
-    );
-    assert!(!handler.verifies_legacy_membership());
-    let req = valid_delegate_delayed_leave_cs_request();
-
-    let err = handler
-        .process_delegate_delayed_leave_cs(&req, DELEGATE_DELAYED_LEAVE_CS_MXID)
-        .await
-        .expect_err("expected MatrixErrorResponse");
-    assert_eq!(err.status, 403, "expected 403");
-    assert_eq!(err.errcode, "M_FORBIDDEN", "expected M_FORBIDDEN");
-    handler.close().await;
-}
-
 /// A malformed mxid header is rejected as 400 M_INVALID_PARAM before the
 /// homeserver is asked anything.
 #[tokio::test]
@@ -5001,7 +5310,7 @@ async fn test_process_delegate_delayed_leave_cs_malformed_mxid() {
     handler.close().await;
 }
 
-// ── Room membership on the standalone endpoints ───────────────────────────────
+// ── Room membership on the legacy endpoints ───────────────────────────────────
 
 /// What `is_joined` should answer in a membership test.
 #[derive(Clone, Copy)]
@@ -5080,27 +5389,14 @@ fn membership_deps(
     }
 }
 
-/// A Handler with `full_access` as the full-access homeservers, running as
-/// the application service of example.com if `app_service` is set. Unlike
-/// the other app-service constructors it leaves `is_joined` exactly as
-/// `deps` mocks it, so an unexpected call panics.
-fn new_membership_handler(
-    deps: HandlerTestDeps,
-    app_service: bool,
-    full_access: &[&str],
-) -> Arc<Handler> {
+/// A Handler running as the application service of example.com. Unlike the
+/// other constructors it leaves `is_joined` exactly as `deps` mocks it, so
+/// an unexpected call panics.
+fn new_membership_handler(deps: HandlerTestDeps) -> Arc<Handler> {
     Handler::new(
         default_auth(),
-        full_access.iter().map(|s| s.to_string()).collect(),
-        if app_service {
-            crate::config::AppServiceConfig {
-                as_token: "as_token".into(),
-                hs_token: HS_TOKEN.into(),
-                hs_server_name: "example.com".into(),
-            }
-        } else {
-            Default::default()
-        },
+        test_app_service_config(),
+        false,
         Duration::ZERO,
         HashMap::from([
             (
@@ -5130,7 +5426,7 @@ fn membership_legacy_request(server: &str, room: &str) -> LegacySfuRequest {
     }
 }
 
-/// The standalone endpoints.
+/// The legacy endpoints.
 #[derive(Clone, Copy, Debug)]
 enum Endpoint {
     Legacy,
@@ -5138,7 +5434,7 @@ enum Endpoint {
     DelegateDelayedLeave,
 }
 
-const STANDALONE_ENDPOINTS: [Endpoint; 3] = [
+const LEGACY_ENDPOINTS: [Endpoint; 3] = [
     Endpoint::Legacy,
     Endpoint::GetToken,
     Endpoint::DelegateDelayedLeave,
@@ -5171,22 +5467,18 @@ async fn call_endpoint(
     }
 }
 
-fn membership_handler_for(
-    probe: &Arc<MembershipProbe>,
-    membership: Membership,
-    app_service: bool,
-) -> Arc<Handler> {
+fn membership_handler_for(probe: &Arc<MembershipProbe>, membership: Membership) -> Arc<Handler> {
     let deps = membership_deps(probe, "@user:example.com", membership);
-    new_membership_handler(deps, app_service, &["example.com"])
+    new_membership_handler(deps)
 }
 
 const MEMBERSHIP_ROOM: &str = "!testRoom:example.com";
 
 #[tokio::test]
 async fn test_membership_joined_user_is_served() {
-    for endpoint in STANDALONE_ENDPOINTS {
+    for endpoint in LEGACY_ENDPOINTS {
         let probe = Arc::new(MembershipProbe::default());
-        let handler = membership_handler_for(&probe, Membership::Joined, true);
+        let handler = membership_handler_for(&probe, Membership::Joined);
         call_endpoint(&handler, endpoint, MEMBERSHIP_ROOM)
             .await
             .unwrap_or_else(|e| panic!("{endpoint:?}: expected success, got {}", e.status));
@@ -5207,9 +5499,9 @@ async fn test_membership_joined_user_is_served() {
 
 #[tokio::test]
 async fn test_membership_not_joined_is_forbidden_and_creates_nothing() {
-    for endpoint in STANDALONE_ENDPOINTS {
+    for endpoint in LEGACY_ENDPOINTS {
         let probe = Arc::new(MembershipProbe::default());
-        let handler = membership_handler_for(&probe, Membership::NotJoined, true);
+        let handler = membership_handler_for(&probe, Membership::NotJoined);
         let err = call_endpoint(&handler, endpoint, MEMBERSHIP_ROOM)
             .await
             .expect_err("expected MatrixErrorResponse");
@@ -5234,9 +5526,9 @@ async fn test_membership_not_joined_is_forbidden_and_creates_nothing() {
 
 #[tokio::test]
 async fn test_membership_check_error_fails_closed_with_502() {
-    for endpoint in STANDALONE_ENDPOINTS {
+    for endpoint in LEGACY_ENDPOINTS {
         let probe = Arc::new(MembershipProbe::default());
-        let handler = membership_handler_for(&probe, Membership::Error, true);
+        let handler = membership_handler_for(&probe, Membership::Error);
         let err = call_endpoint(&handler, endpoint, MEMBERSHIP_ROOM)
             .await
             .expect_err("expected MatrixErrorResponse");
@@ -5252,15 +5544,15 @@ async fn test_membership_check_error_fails_closed_with_502() {
 }
 
 /// The configured homeserver not resolving is a deployment problem, not the
-/// client's: the standalone endpoints fail closed with 502 rather than the
+/// client's: the legacy endpoints fail closed with 502 rather than the
 /// resolver's usual 400.
 #[tokio::test]
 async fn test_membership_unresolvable_homeserver_fails_closed_with_502() {
-    for endpoint in STANDALONE_ENDPOINTS {
+    for endpoint in LEGACY_ENDPOINTS {
         let probe = Arc::new(MembershipProbe::default());
         let mut deps = membership_deps(&probe, "@user:example.com", Membership::Unmocked);
         deps.resolve_cs_api_url_fn = Some(Box::new(|_| Err("no .well-known".into())));
-        let handler = new_membership_handler(deps, true, &["example.com"]);
+        let handler = new_membership_handler(deps);
         let err = call_endpoint(&handler, endpoint, MEMBERSHIP_ROOM)
             .await
             .expect_err("expected MatrixErrorResponse");
@@ -5275,33 +5567,17 @@ async fn test_membership_unresolvable_homeserver_fails_closed_with_502() {
     }
 }
 
-/// Without the application service configuration there is no credential to
-/// ask a homeserver: `is_joined` is never consulted (an unmocked `is_joined`
-/// panics) and the OpenID token alone is checked, as before.
-#[tokio::test]
-async fn test_membership_without_app_service_never_calls_is_joined() {
-    for endpoint in STANDALONE_ENDPOINTS {
-        let probe = Arc::new(MembershipProbe::default());
-        let handler = membership_handler_for(&probe, Membership::Unmocked, false);
-        call_endpoint(&handler, endpoint, MEMBERSHIP_ROOM)
-            .await
-            .unwrap_or_else(|e| panic!("{endpoint:?}: expected success, got {}", e.status));
-        assert_eq!(probe.is_joined_calls(), 0, "{endpoint:?}: is_joined calls");
-        handler.close().await;
-    }
-}
-
 /// The membership check runs after the request's local checks, so a request
 /// that is refused anyway costs the homeserver nothing: here a user of a
-/// restricted homeserver asking for delegation.
+/// remote homeserver asking for delegation.
 #[tokio::test]
 async fn test_membership_checked_after_local_checks() {
     let probe = Arc::new(MembershipProbe::default());
-    let handler = new_membership_handler(
-        membership_deps(&probe, "@user:third.com", Membership::Unmocked),
-        true,
-        &["example.com"],
-    );
+    let handler = new_membership_handler(membership_deps(
+        &probe,
+        "@user:third.com",
+        Membership::Unmocked,
+    ));
 
     let mut req = valid_delegate_delayed_leave_request();
     req.openid_token.matrix_server_name = "third.com".into();
@@ -5313,7 +5589,7 @@ async fn test_membership_checked_after_local_checks() {
     assert_eq!(err.status, 403);
     assert_eq!(
         err.err,
-        "Delegation of delayed events is only supported for full access users"
+        "Delegation of delayed events is only supported for local users"
     );
 
     let mut req = valid_sfu_request();
@@ -5332,17 +5608,17 @@ async fn test_membership_checked_after_local_checks() {
     handler.close().await;
 }
 
-/// A restricted user (from another homeserver) is checked too, against the
+/// A remote user (from another homeserver) is checked too, against the
 /// configured homeserver and never the server named in the OpenID token, so
 /// the AS token is never sent to a server picked by the client.
 #[tokio::test]
-async fn test_membership_checks_restricted_user_against_configured_homeserver() {
+async fn test_membership_checks_remote_user_against_configured_homeserver() {
     let probe = Arc::new(MembershipProbe::default());
-    let handler = new_membership_handler(
-        membership_deps(&probe, "@user:other.com", Membership::Joined),
-        true,
-        &["example.com"],
-    );
+    let handler = new_membership_handler(membership_deps(
+        &probe,
+        "@user:other.com",
+        Membership::Joined,
+    ));
     handler
         .process_legacy_sfu_request(&membership_legacy_request("other.com", MEMBERSHIP_ROOM))
         .await
@@ -5365,11 +5641,11 @@ async fn test_membership_checks_restricted_user_against_configured_homeserver() 
 #[tokio::test]
 async fn test_membership_not_joined_with_delay_id_registers_no_job() {
     let probe = Arc::new(MembershipProbe::default());
-    let handler = new_membership_handler(
-        membership_deps(&probe, "@user:example.com", Membership::NotJoined),
-        true,
-        &["example.com"],
-    );
+    let handler = new_membership_handler(membership_deps(
+        &probe,
+        "@user:example.com",
+        Membership::NotJoined,
+    ));
     let mut req = valid_sfu_request();
     req.delay_id = "syd_delay123".into();
     req.delay_timeout = 30000;
@@ -5382,52 +5658,6 @@ async fn test_membership_not_joined_with_delay_id_registers_no_job() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(probe.participant_lookups(), 0);
     handler.close().await;
-}
-
-/// The configured homeserver can only vouch for membership in rooms it is
-/// in, which is every room with a call on this SFU exactly when its users
-/// are the only ones who can create LiveKit rooms. With other full-access
-/// homeservers, a wildcard, or a full-access homeserver that is not the
-/// configured one, the standalone endpoints are served on the OpenID token
-/// alone, as before.
-#[tokio::test]
-async fn test_membership_skipped_unless_hs_is_the_only_full_access_homeserver() {
-    // example.com is full access, so all standalone endpoints serve its user.
-    for full_access in [&["example.com", "other.com"][..], &["*"][..]] {
-        for endpoint in STANDALONE_ENDPOINTS {
-            let probe = Arc::new(MembershipProbe::default());
-            let deps = membership_deps(&probe, "@user:example.com", Membership::Unmocked);
-            let handler = new_membership_handler(deps, true, full_access);
-            assert!(!handler.verifies_legacy_membership(), "{full_access:?}");
-            call_endpoint(&handler, endpoint, MEMBERSHIP_ROOM)
-                .await
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "{full_access:?} {endpoint:?}: expected success, got {}",
-                        e.status
-                    )
-                });
-            assert_eq!(
-                probe.is_joined_calls(),
-                0,
-                "{full_access:?} {endpoint:?}: is_joined calls"
-            );
-            handler.close().await;
-        }
-    }
-    // example.com is restricted here, so only the token endpoints serve its
-    // user (delegation is refused locally either way).
-    for endpoint in [Endpoint::Legacy, Endpoint::GetToken] {
-        let probe = Arc::new(MembershipProbe::default());
-        let deps = membership_deps(&probe, "@user:example.com", Membership::Unmocked);
-        let handler = new_membership_handler(deps, true, &["other.com"]);
-        assert!(!handler.verifies_legacy_membership());
-        call_endpoint(&handler, endpoint, MEMBERSHIP_ROOM)
-            .await
-            .unwrap_or_else(|e| panic!("{endpoint:?}: expected success, got {}", e.status));
-        assert_eq!(probe.is_joined_calls(), 0, "{endpoint:?}: is_joined calls");
-        handler.close().await;
-    }
 }
 
 #[test]

@@ -19,17 +19,18 @@ use livekit_protocol::{
     RoomParticipantIdentity, UpdateParticipantRequest,
 };
 use rand::Rng;
+use resolvematrix::server::{MatrixResolver, MatrixResolverBuilder};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
 use crate::delayed_event_manager::{AppServiceIdentity, DELAYED_EVENTS_ENDPOINT, DelayEventAction};
-use crate::requests::{GetTokenSsRequest, GetTokenSsResponse, OpenIdTokenType};
+use crate::requests::{
+    GET_TOKEN_SS_PATH, GET_TOKEN_SS_UNSTABLE_PATH, GetTokenCsRequest, GetTokenSsRequest,
+    GetTokenSsResponse, OpenIdTokenType,
+};
 use crate::retry::{Classify, ErrorClass};
-
-/// The path of the `/rtc/livekit/get_token` S-S endpoint,.
-pub const GET_TOKEN_SS_PATH: &str =
-    "/_matrix/federation/unstable/io.element.msc4195/rtc/livekit/get_token";
 
 /// The authentication bundle for talking to LiveKit.
 #[derive(Debug, Clone, Default)]
@@ -146,6 +147,9 @@ pub struct TtlCache<V> {
 /// A TTL cache for resolved Client-Server API URLs.
 pub type CsApiUrlCache = TtlCache<CsApiUrl>;
 
+/// Upper bound on cached Client-Server API URLs.
+pub const CS_API_URL_CACHE_MAX_ENTRIES: usize = 10_000;
+
 impl<V> Default for TtlCache<V> {
     fn default() -> Self {
         Self {
@@ -160,9 +164,7 @@ impl<V: Clone> TtlCache<V> {
         Self::default()
     }
 
-    /// A cache that holds at most `max_entries` live entries. Inserts beyond
-    /// the bound first purge expired entries and are dropped when the cache
-    /// is still full.
+    /// A cache that holds at most `max_entries` entries.
     pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
@@ -179,6 +181,9 @@ impl<V: Clone> TtlCache<V> {
         }
     }
 
+    /// Upserts an entry in the cache. If insertion is required and the cache is full, expired
+    /// entries are purged. If the cache is still full afterwards, the entry closest to expiry
+    /// is evicted.
     pub fn set(&self, server_name: &str, value: V, ttl: Duration) {
         let now = Instant::now();
         let mut entries = self.entries.write().unwrap();
@@ -187,8 +192,13 @@ impl<V: Clone> TtlCache<V> {
             && !entries.contains_key(server_name)
         {
             entries.retain(|_, (_, expires_at)| now <= *expires_at);
-            if entries.len() >= max {
-                return;
+            if entries.len() >= max
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, (_, expires_at))| *expires_at)
+                    .map(|(key, _)| key.clone())
+            {
+                entries.remove(&oldest);
             }
         }
         entries.insert(server_name.to_owned(), (value, now + ttl));
@@ -206,6 +216,33 @@ fn marshal_strings(ss: &[&str]) -> Vec<u8> {
 fn sha256_unpadded_base64(data: &[u8]) -> String {
     let hash = Sha256::digest(data);
     STANDARD_NO_PAD.encode(hash)
+}
+
+/// The stable slot ID of room-wide `m.call` application instances.
+pub const M_CALL_ROOM_SLOT_ID: &str = "m.call#room";
+
+/// The unstable slot ID of room-wide `m.call` application instances used by earlier
+/// implementations of MSC4196.
+pub const M_CALL_ROOM_SLOT_ID_UNSTABLE: &str = "m.call#ROOM";
+
+/// If the input is the unstable slot ID of room-wide `m.call` applications, maps it
+/// to the stable identifier. Otherwise, returns the input unchanged.
+pub fn map_to_stable_m_call_slot_id(slot_id: &str) -> &str {
+    if slot_id == M_CALL_ROOM_SLOT_ID_UNSTABLE {
+        M_CALL_ROOM_SLOT_ID
+    } else {
+        slot_id
+    }
+}
+
+/// If the input is the stable slot ID of room-wide `m.call` applications, maps it
+/// to the unstable identifier. Otherwise, returns the input unchanged.
+pub fn map_to_unstable_m_call_slot_id(slot_id: &str) -> &str {
+    if slot_id == M_CALL_ROOM_SLOT_ID {
+        M_CALL_ROOM_SLOT_ID_UNSTABLE
+    } else {
+        slot_id
+    }
 }
 
 /// Returns the deterministic LiveKit room alias for a given
@@ -641,6 +678,11 @@ pub trait Deps: Send + Sync {
         false
     }
 
+    /// The federation resolver, if one was set up.
+    fn federation_client(&self) -> Option<&FederationClient> {
+        None
+    }
+
     /// Constructs a LiveKit room service client.
     fn new_room_service_client(
         &self,
@@ -704,6 +746,17 @@ pub trait Deps: Send + Sync {
         resolve_cs_api_url_via(self, server_name, overrides, cache).await
     }
 
+    /// Locates the federation API of `server_name` following the server
+    /// discovery rules of the Server-Server API. Requests to the returned base
+    /// URL must go through the returned client. Fails when no resolver was
+    /// set up.
+    async fn resolve_ss_api_url(&self, server_name: &str) -> Result<FederationTarget, String> {
+        match self.federation_client() {
+            Some(federation) => federation.resolve(server_name).await,
+            None => Err("federation resolution is not configured".into()),
+        }
+    }
+
     /// Validates an OpenID token against its homeserver's federation API and
     /// returns the user info (notably the `sub` — the Matrix user ID).
     async fn exchange_openid_userinfo(&self, token: &OpenIdTokenType) -> Result<UserInfo, String> {
@@ -711,18 +764,26 @@ pub trait Deps: Send + Sync {
             return Err("missing parameters in openid token".into());
         }
 
-        let base =
-            resolve_federation_base_url(&token.matrix_server_name, self.skip_verify_tls()).await;
+        let target = self
+            .resolve_ss_api_url(&token.matrix_server_name)
+            .await
+            .map_err(|e| {
+                error!(server_name = %token.matrix_server_name, err = %e,
+                    "OpenIDUserInfo: Failed to resolve server name");
+                format!("failed to resolve {}: {e}", token.matrix_server_name)
+            })?;
 
-        let url = format!("{base}/_matrix/federation/v1/openid/userinfo");
-        let resp = http_client(self.skip_verify_tls())
+        let url = format!("{}/_matrix/federation/v1/openid/userinfo", target.base_url);
+        let resp = target
+            .client
             .get(&url)
             .query(&[("access_token", token.access_token.as_str())])
             .timeout(Duration::from_secs(30))
             .send()
             .await
             .map_err(|e| {
-                let msg = error_chain(&e);
+                // Strip the URL from the logged error as it contains the access token.
+                let msg = error_chain(&e.without_url());
                 error!(err = %msg, "OpenIDUserInfo: Failed to look up user info");
                 format!("failed to look up user info: {msg}")
             })?;
@@ -733,10 +794,10 @@ pub trait Deps: Send + Sync {
                 "failed to look up user info: http status code {status}"
             ));
         }
-        let info: UserInfo = resp
-            .json()
-            .await
-            .map_err(|e| format!("failed to look up user info: {e}"))?;
+        let info: UserInfo = resp.json().await.map_err(|e| {
+            // Strip the URL from the logged error as it contains the access token.
+            format!("failed to look up user info: {}", e.without_url())
+        })?;
         Ok(info)
     }
 
@@ -770,7 +831,7 @@ pub trait Deps: Send + Sync {
             .await
             .map_err(|err| {
                 error!(
-                    room = %room, lk_id = %lk_identity, matrix_user, access = "full", err = %err,
+                    room = %room, lk_id = %lk_identity, matrix_user, err = %err,
                     "CreateLiveKitRoom: Error creating room"
                 );
                 format!("unable to create room {room}: {err}")
@@ -784,7 +845,6 @@ pub trait Deps: Send + Sync {
             room_sid = %lk_room.sid,
             lk_id = %lk_identity,
             matrix_user,
-            access = "full",
             "CreateLiveKitRoom"
         );
 
@@ -921,10 +981,8 @@ pub trait Deps: Send + Sync {
     /// POSTs the given action (restart or send) to the Matrix CS-API for
     /// `delay_id`.
     ///
-    /// When `identity` is `Some`, the request authenticates via an
-    /// application-service identity assertion (see
-    /// https://spec.matrix.org/v1.18/application-service-api/#identity-assertion).
-    /// When `identity` is `None`, the request is sent unauthenticated.
+    /// The request authenticates via an application-service identity
+    /// assertion (see https://spec.matrix.org/v1.18/application-service-api/#identity-assertion).
     ///
     /// Return contract:
     ///   - 2xx, 404 on send (MSC4140 already sent or
@@ -939,7 +997,7 @@ pub trait Deps: Send + Sync {
         cs_api_url: &CsApiUrl,
         delay_id: &str,
         action: DelayEventAction,
-        identity: Option<AppServiceIdentity<'_>>,
+        identity: AppServiceIdentity<'_>,
     ) -> Result<u16, ActionError> {
         // The URL is built by pushing path segments, which percent-escapes
         // delay_id — preventing path-traversal attacks since delay_id is
@@ -964,20 +1022,16 @@ pub trait Deps: Send + Sync {
             segments.push(delay_id);
             segments.push(action.as_str());
         }
-        if let Some(identity) = &identity {
-            endpoint
-                .query_pairs_mut()
-                .append_pair("user_id", identity.user_id);
-        }
+        endpoint
+            .query_pairs_mut()
+            .append_pair("user_id", identity.user_id);
 
-        let mut req = http_client(self.skip_verify_tls())
+        let req = http_client(self.skip_verify_tls())
             .post(endpoint.clone())
             .header(http::header::CONTENT_TYPE, "application/json")
             .body("{}")
-            .timeout(Duration::from_secs(5));
-        if let Some(identity) = &identity {
-            req = req.bearer_auth(identity.as_token);
-        }
+            .timeout(Duration::from_secs(5))
+            .bearer_auth(identity.as_token);
         let resp = req.send().await.map_err(|e| {
             let msg = error_chain(&e);
             debug!(url = %endpoint, err = %msg, "execute_delayed_event_action");
@@ -1175,15 +1229,17 @@ pub trait Deps: Send + Sync {
         Ok((status, body))
     }
 
-    /// Relays a `/rtc/livekit/get_token` S-S request to `destination` via
-    /// this homeserver's federation proxy.
+    /// Relays the `/rtc/livekit/get_token` C-S request `req` of the local
+    /// user `user_id` to the homeserver it names in `server_name` as an S-S
+    /// request via this homeserver's federation proxy.
     async fn request_get_token_via_federation(
         &self,
         own_cs_api_url: &CsApiUrl,
         as_token: &str,
-        destination: &str,
-        req: &GetTokenSsRequest,
+        user_id: &str,
+        req: &GetTokenCsRequest,
     ) -> Result<GetTokenSsResponse, FederationTokenError> {
+        let destination = req.server_name.as_str();
         let mut endpoint = url::Url::parse(own_cs_api_url.as_str()).map_err(|e| {
             FederationTokenError::Other(format!("invalid client-server API URL: {e}"))
         })?;
@@ -1204,67 +1260,127 @@ pub trait Deps: Send + Sync {
                 "fed_proxy",
             ]);
 
-        let resp = http_client(self.skip_verify_tls())
-            .post(endpoint.clone())
-            .bearer_auth(as_token)
-            .json(&serde_json::json!({
-                "destination": destination,
-                "method": "POST",
-                "path": GET_TOKEN_SS_PATH,
-                "body": req,
-            }))
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| {
-                let msg = error_chain(&e);
-                debug!(url = %endpoint, err = %msg, "request_get_token_via_federation");
-                FederationTokenError::Other(format!("failed to reach the federation proxy: {msg}"))
-            })?;
+        let ss_req = |slot_id: &str| GetTokenSsRequest {
+            user_id: user_id.to_owned(),
+            url: req.url.clone(),
+            room_id: req.room_id.clone(),
+            slot_id: slot_id.to_owned(),
+            member_id: req.member_id.clone(),
+        };
 
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(FederationTokenError::Other(format!(
-                "federation proxy request failed: http status code {}",
-                status.as_u16()
-            )));
-        }
-
-        // `content` is left untyped here: on a destination-side error it's a
-        // Matrix error body ({errcode, error}), not a GetTokenSsResponse.
-        #[derive(Deserialize)]
-        struct FedProxyResponse {
-            status: u16,
-            #[serde(default)]
-            content: Option<serde_json::Value>,
-        }
-        let parsed: FedProxyResponse = resp.json().await.map_err(|e| {
-            FederationTokenError::Other(format!("failed to parse federation proxy response: {e}"))
-        })?;
-
-        if !(200..300).contains(&parsed.status) {
-            let errcode = parsed
-                .content
-                .as_ref()
-                .and_then(|c| c.get("errcode"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            return Err(FederationTokenError::Destination {
-                status: parsed.status,
+        let client = http_client(self.skip_verify_tls());
+        match post_via_fed_proxy(
+            client,
+            &endpoint,
+            as_token,
+            destination,
+            GET_TOKEN_SS_PATH,
+            // Pass the slot ID on unchanged. A destination that supports the
+            // stable endpoint maps the unstable `m.call` slot ID itself.
+            &ss_req(&req.slot_id),
+        )
+        .await
+        {
+            // The destination doesn't recognise the stable endpoint yet. Retry
+            // on the unstable one. The spec mandates 404 M_UNRECOGNIZED for
+            // unknown endpoints. An empty errcode is accepted, too, because
+            // versions predating the stable endpoints did not include the
+            // error code on 404s.
+            Err(FederationTokenError::Destination {
+                status: 404,
                 errcode,
-            });
+            }) if errcode.is_empty() || errcode == "M_UNRECOGNIZED" => {
+                debug!(%destination, %errcode,
+                    "request_get_token_via_federation: stable endpoint not recognised, retrying on the unstable one");
+                post_via_fed_proxy(
+                    client,
+                    &endpoint,
+                    as_token,
+                    destination,
+                    GET_TOKEN_SS_UNSTABLE_PATH,
+                    // A destination without the stable endpoint predates the
+                    // m.call slot ID mapping and puts its /sfu/get publishers
+                    // into the room of the unstable slot ID. Send what its
+                    // local clients would send to an unstable endpoint.
+                    &ss_req(map_to_unstable_m_call_slot_id(&req.slot_id)),
+                )
+                .await
+            }
+            result => result,
         }
-
-        let content = parsed.content.ok_or_else(|| {
-            FederationTokenError::Other("destination homeserver returned an empty response".into())
-        })?;
-        serde_json::from_value(content).map_err(|e| {
-            FederationTokenError::Other(format!(
-                "failed to parse destination homeserver response: {e}"
-            ))
-        })
     }
+}
+
+/// POSTs `body` to the S-S `path` on `destination` via the federation proxy
+/// at `endpoint` and decodes the destination's response.
+async fn post_via_fed_proxy<B: Serialize + ?Sized, R: DeserializeOwned>(
+    client: &reqwest::Client,
+    endpoint: &url::Url,
+    as_token: &str,
+    destination: &str,
+    path: &str,
+    body: &B,
+) -> Result<R, FederationTokenError> {
+    let resp = client
+        .post(endpoint.clone())
+        .bearer_auth(as_token)
+        .json(&serde_json::json!({
+            "destination": destination,
+            "method": "POST",
+            "path": path,
+            "body": body,
+        }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| {
+            let msg = error_chain(&e);
+            debug!(url = %endpoint, %path, err = %msg, "post_via_fed_proxy");
+            FederationTokenError::Other(format!("failed to reach the federation proxy: {msg}"))
+        })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(FederationTokenError::Other(format!(
+            "federation proxy request failed: http status code {}",
+            status.as_u16()
+        )));
+    }
+
+    // `content` is left untyped here: on a destination-side error it's a
+    // Matrix error body ({errcode, error}), not an `R`.
+    #[derive(Deserialize)]
+    struct FedProxyResponse {
+        status: u16,
+        #[serde(default)]
+        content: Option<serde_json::Value>,
+    }
+    let parsed: FedProxyResponse = resp.json().await.map_err(|e| {
+        FederationTokenError::Other(format!("failed to parse federation proxy response: {e}"))
+    })?;
+
+    if !(200..300).contains(&parsed.status) {
+        let errcode = parsed
+            .content
+            .as_ref()
+            .and_then(|c| c.get("errcode"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        return Err(FederationTokenError::Destination {
+            status: parsed.status,
+            errcode,
+        });
+    }
+
+    let content = parsed.content.ok_or_else(|| {
+        FederationTokenError::Other("destination homeserver returned an empty response".into())
+    })?;
+    serde_json::from_value(content).map_err(|e| {
+        FederationTokenError::Other(format!(
+            "failed to parse destination homeserver response: {e}"
+        ))
+    })
 }
 
 /// The production [`Deps`] implementation — all behaviour comes from the
@@ -1273,12 +1389,28 @@ pub trait Deps: Send + Sync {
 pub struct RealDeps {
     /// Whether outbound TLS connections skip certificate verification
     /// (LIVEKIT_INSECURE_SKIP_VERIFY_TLS).
-    pub skip_verify_tls: bool,
+    skip_verify_tls: bool,
+    /// Client for resolving Server-Server API URLs and issuing Server-Server
+    /// requests.
+    federation_client: Option<FederationClient>,
+}
+
+impl RealDeps {
+    pub fn new(skip_verify_tls: bool) -> Result<Self, String> {
+        Ok(Self {
+            skip_verify_tls,
+            federation_client: Some(FederationClient::new(skip_verify_tls)?),
+        })
+    }
 }
 
 impl Deps for RealDeps {
     fn skip_verify_tls(&self) -> bool {
         self.skip_verify_tls
+    }
+
+    fn federation_client(&self) -> Option<&FederationClient> {
+        self.federation_client.as_ref()
     }
 }
 
@@ -1338,82 +1470,100 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// How long resolved federation base URLs are cached.
-const FEDERATION_BASE_URL_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long resolved federation destinations are cached.
+const FEDERATION_RESOLUTION_TTL: Duration = Duration::from_secs(60 * 60);
 
-/// Resolves the federation base URL for a Matrix server name: an explicit
-/// port is used verbatim; otherwise .well-known/matrix/server delegation is
-/// attempted, falling back to the default federation port 8448. Resolved
-/// URLs are cached, so token verification does not pay an extra well-known
-/// round trip per request.
-async fn resolve_federation_base_url(server_name: &str, skip_verify_tls: bool) -> String {
-    // Bounded because server names arrive in unauthenticated requests.
-    static CACHE: std::sync::LazyLock<TtlCache<String>> =
-        std::sync::LazyLock::new(|| TtlCache::with_max_entries(10_000));
-    let well_known_url = format!("https://{server_name}/.well-known/matrix/server");
-    resolve_federation_base_url_with(server_name, skip_verify_tls, &CACHE, &well_known_url).await
+/// Upper bound on cached federation destinations.
+const SS_API_URL_CACHE_MAX_ENTRIES: usize = 10_000;
+
+/// A remote homeserver's federation API as given by its URL and the HTTP
+/// client that must be used to access it.
+///
+/// Access to the federation API must go through the HTTP client. For SRV records
+/// the Server-Server API requires connecting to the SRV target while keeping the
+/// server name as TLS SNI and `Host` header (which is what the certificate is
+/// validated against). `base_url`, therefore, names the server name, and `client`
+/// is routed through the resolver's cache so that its DNS lookup of that name
+/// yields the SRV target's address rather than the server name's A/AAAA records.
+#[derive(Clone)]
+pub struct FederationTarget {
+    /// Scheme, host and port of the federation API, where the host is the
+    /// server name (or its delegated hostname) rather than the SRV target.
+    pub base_url: String,
+    /// The client to use for `base_url`. It routes `base_url`'s host to the
+    /// resolved destination for as long as the resolution is cached.
+    pub client: reqwest::Client,
 }
 
-async fn resolve_federation_base_url_with(
-    server_name: &str,
-    skip_verify_tls: bool,
-    cache: &TtlCache<String>,
-    well_known_url: &str,
-) -> String {
-    if has_explicit_port(server_name) {
-        return format!("https://{server_name}");
-    }
-
-    if let Some(base) = cache.get(server_name) {
-        return base;
-    }
-
-    #[derive(Deserialize)]
-    struct WellKnownServer {
-        #[serde(rename = "m.server", default)]
-        server: String,
-    }
-
-    let fallback = format!("https://{server_name}:8448");
-    let resp = match http_client(skip_verify_tls)
-        .get(well_known_url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    {
-        Ok(resp) => resp,
-        // Transport errors are not cached — the next request retries.
-        Err(_) => return fallback,
-    };
-
-    let mut base = fallback;
-    if resp.status().is_success()
-        && let Ok(parsed) = resp.json::<WellKnownServer>().await
-        && !parsed.server.is_empty()
-    {
-        let delegated = if has_explicit_port(&parsed.server) {
-            parsed.server
-        } else {
-            format!("{}:8448", parsed.server)
-        };
-        base = format!("https://{delegated}");
-    }
-    // The server answered definitively (delegation or no well-known record),
-    // so the result is cacheable.
-    cache.set(server_name, base.clone(), FEDERATION_BASE_URL_TTL);
-    base
+/// A client for accessing the federation API on a homeserver.
+///
+/// Requests must be made by first calling [`FederationClient::resolve`] and
+/// then using the returned [`FederationTarget`].
+pub struct FederationClient {
+    /// Resolver for the federation base URL.
+    resolver: Arc<MatrixResolver>,
+    /// Routes the hostnames of resolved server names to their destination.
+    client: reqwest::Client,
 }
 
-/// Reports whether a Matrix server name carries an explicit port
-/// (host:port, or [ipv6]:port).
-fn has_explicit_port(server_name: &str) -> bool {
-    if let Some(rest) = server_name.strip_prefix('[') {
-        // IPv6 literal: a port only exists after the closing bracket.
-        return rest
-            .rsplit_once(']')
-            .is_some_and(|(_, after)| after.starts_with(':'));
+impl FederationClient {
+    pub fn new(skip_verify_tls: bool) -> Result<Self, String> {
+        let resolver = Arc::new(
+            MatrixResolverBuilder::new()
+                .cache_ttl(FEDERATION_RESOLUTION_TTL)
+                .dangerous_tls_accept_invalid_certs(skip_verify_tls)
+                .build()
+                .map_err(|e| format!("failed to build server name resolver: {e}"))?,
+        );
+        let client = resolver
+            .create_client()
+            .map_err(|e| format!("failed to build federation HTTP client: {e}"))?;
+        Ok(Self { resolver, client })
     }
-    server_name.contains(':')
+
+    /// Resolves `server_name` into the federation API URL and the client to
+    /// reach it with.
+    pub async fn resolve(&self, server_name: &str) -> Result<FederationTarget, String> {
+        let resolution = self
+            .resolver
+            .resolve_server(server_name)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.bound_cache();
+        let base_url = resolution.base_url();
+        debug!(server_name, step = %resolution.resolution_step, %base_url,
+            "FederationClient: resolved server name");
+        Ok(FederationTarget {
+            base_url,
+            client: self.client.clone(),
+        })
+    }
+
+    /// Purges expired entries and evicts the entries closest to expiry once
+    /// the resolution cache exceeds [`SS_API_URL_CACHE_MAX_ENTRIES`].
+    fn bound_cache(&self) {
+        let mut entries = self.resolver.get_all_cache_entries();
+        if entries.len() <= SS_API_URL_CACHE_MAX_ENTRIES {
+            return;
+        }
+        let excess = entries.len() - SS_API_URL_CACHE_MAX_ENTRIES;
+        debug!(
+            excess,
+            "FederationClient: resolution cache exceeded its bound"
+        );
+        // All entries share one TTL, so expiry order is insertion order.
+        entries.sort_unstable_by_key(|(_, entry)| entry.expires_at);
+        // The resolver only drops expired entries when they are looked up, so
+        // purge all of them while the copy is at hand. If that is not enough,
+        // the oldest live entries follow.
+        let now = SystemTime::now();
+        let expired = entries.partition_point(|(_, entry)| entry.expires_at <= now);
+        // Evicted one by one rather than by clearing the cache as that would also drop the
+        // host-to-destination mapping of every other entry.
+        for (server_name, _) in entries.iter().take(expired.max(excess)) {
+            self.resolver.remove_cache_entry(server_name);
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1456,7 +1606,7 @@ pub(crate) mod test_support {
     pub async fn spawn_https_server(router: Router) -> SocketAddr {
         // Multiple rustls crypto backends are enabled in the dependency
         // graph, so the process-level provider must be picked explicitly.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
             .unwrap();
         let config = axum_server::tls_rustls::RustlsConfig::from_der(
@@ -1619,6 +1769,55 @@ mod tests {
         );
     }
 
+    /// The alias is a plain hash. Mapping has to be applied by the caller.
+    #[test]
+    fn test_livekit_room_alias_for_does_not_map_m_call_slot_ids() {
+        let room = "!room:example.com";
+        assert_ne!(
+            livekit_room_alias_for(room, M_CALL_ROOM_SLOT_ID_UNSTABLE),
+            livekit_room_alias_for(room, M_CALL_ROOM_SLOT_ID),
+            "the room alias should be mapped by callers"
+        );
+    }
+
+    #[test]
+    fn test_map_to_stable_m_call_slot_id() {
+        assert_eq!(map_to_stable_m_call_slot_id("m.call#ROOM"), "m.call#room");
+        assert_eq!(map_to_stable_m_call_slot_id("m.call#room"), "m.call#room");
+        for other in [
+            "m.call#Room",
+            "m.call#room ",
+            "m.call#ROOM#",
+            "m.other#ROOM",
+            "ROOM",
+        ] {
+            assert_eq!(
+                map_to_stable_m_call_slot_id(other),
+                other,
+                "{other:?} was mapped"
+            );
+        }
+    }
+
+    #[test]
+    fn test_map_to_unstable_m_call_slot_id() {
+        assert_eq!(map_to_unstable_m_call_slot_id("m.call#room"), "m.call#ROOM");
+        assert_eq!(map_to_unstable_m_call_slot_id("m.call#ROOM"), "m.call#ROOM");
+        for other in [
+            "m.call#Room",
+            "m.call#room ",
+            "m.call#ROOM#",
+            "m.other#ROOM",
+            "ROOM",
+        ] {
+            assert_eq!(
+                map_to_unstable_m_call_slot_id(other),
+                other,
+                "{other:?} was mapped"
+            );
+        }
+    }
+
     // ── legacy_livekit_identity_for ───────────────────────────────────────────
 
     /// Verifies against the test vector from an earlier version of the spec
@@ -1722,136 +1921,86 @@ mod tests {
 
     // ── TtlCache ──────────────────────────────────────────────────────────────
 
-    /// A bounded cache purges expired entries before dropping inserts.
+    /// A bounded cache purges expired entries and then evicts the entry
+    /// closest to expiry to make room.
     #[test]
     fn test_ttl_cache_max_entries() {
         let cache: TtlCache<String> = TtlCache::with_max_entries(2);
-        cache.set("a", "1".into(), Duration::from_secs(60));
+        cache.set("a", "1".into(), Duration::from_secs(30));
         cache.set("b", "2".into(), Duration::from_secs(60));
 
-        // At the bound: a new key is dropped, an existing key still updates.
-        cache.set("c", "3".into(), Duration::from_secs(60));
-        assert_eq!(
-            cache.get("c"),
-            None,
-            "insert beyond the bound must be dropped"
-        );
-        cache.set("a", "1b".into(), Duration::from_secs(60));
+        // Updating an existing key at the bound evicts nothing.
+        cache.set("a", "1b".into(), Duration::from_secs(30));
         assert_eq!(cache.get("a"), Some("1b".into()));
+        assert_eq!(cache.get("b"), Some("2".into()));
 
-        // Expired entries make room.
-        cache.set("a", "1c".into(), Duration::ZERO);
+        // A new key at the bound evicts the entry closest to expiry.
+        cache.set("c", "3".into(), Duration::from_secs(60));
+        assert_eq!(cache.get("a"), None, "oldest entry must be evicted");
+        assert_eq!(cache.get("b"), Some("2".into()));
+        assert_eq!(cache.get("c"), Some("3".into()));
+
+        // Expired entries are purged before live ones are evicted.
         cache.set("b", "2c".into(), Duration::ZERO);
         std::thread::sleep(Duration::from_millis(10));
-        cache.set("c", "3".into(), Duration::from_secs(60));
-        assert_eq!(cache.get("c"), Some("3".into()));
+        cache.set("d", "4".into(), Duration::from_secs(60));
+        assert_eq!(cache.get("b"), None, "expired entry must be purged");
+        assert_eq!(cache.get("c"), Some("3".into()), "live entry must survive");
+        assert_eq!(cache.get("d"), Some("4".into()));
     }
 
-    // ── resolve_federation_base_url ───────────────────────────────────────────
+    // ── FederationClient ──────────────────────────────────────────────────────
 
-    async fn spawn_counting_well_known_server(
-        response_status: http::StatusCode,
-        response_body: &'static str,
-    ) -> (TestHttpServer, Arc<AtomicU32>) {
-        let hits = Arc::new(AtomicU32::new(0));
-        let hits_clone = hits.clone();
-        let router = Router::new().route(
-            "/{*path}",
-            any(move || {
-                let hits = hits_clone.clone();
-                async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    (response_status, response_body)
-                }
-            }),
-        );
-        let server = spawn_http_server(router).await;
-        (server, hits)
-    }
-
-    /// A well-known delegation is followed and cached: the second resolution
-    /// does not fetch again.
+    /// IP literals resolve to themselves, with the given port or 8448 as the
+    /// default, without any network lookups.
     #[tokio::test]
-    async fn test_resolve_federation_base_url_caches_delegation() {
-        let (server, hits) = spawn_counting_well_known_server(
-            http::StatusCode::OK,
-            r#"{"m.server": "fed.example.com:1234"}"#,
-        )
-        .await;
-        let cache: TtlCache<String> = TtlCache::new();
-        let well_known_url = format!("{}/.well-known/matrix/server", server.url);
-
-        for _ in 0..2 {
-            let base =
-                resolve_federation_base_url_with("example.com", false, &cache, &well_known_url)
-                    .await;
-            assert_eq!(base, "https://fed.example.com:1234");
+    async fn test_federation_client_resolves_ip_literals() {
+        let federation = FederationClient::new(false).expect("failed to build");
+        for (server_name, expected) in [
+            ("127.0.0.1:1234", "https://127.0.0.1:1234"),
+            ("127.0.0.1", "https://127.0.0.1:8448"),
+            ("[::1]:8449", "https://[::1]:8449"),
+            ("[::1]", "https://[::1]:8448"),
+        ] {
+            assert_eq!(
+                federation.resolve(server_name).await.unwrap().base_url,
+                expected,
+                "resolve({server_name:?})"
+            );
         }
+    }
+
+    /// An explicit port skips discovery. Host and port are used verbatim.
+    #[tokio::test]
+    async fn test_federation_client_resolves_explicit_port() {
+        let federation = FederationClient::new(false).expect("failed to build");
         assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "expected the resolution to be cached"
+            federation
+                .resolve("example.com:8449")
+                .await
+                .unwrap()
+                .base_url,
+            "https://example.com:8449"
         );
     }
 
-    /// A definitive "no well-known record" answer resolves to port 8448 and
-    /// is cached too.
+    /// Without a configured federation resolver, token verification fails.
     #[tokio::test]
-    async fn test_resolve_federation_base_url_caches_fallback() {
-        let (server, hits) =
-            spawn_counting_well_known_server(http::StatusCode::NOT_FOUND, "").await;
-        let cache: TtlCache<String> = TtlCache::new();
-        let well_known_url = format!("{}/.well-known/matrix/server", server.url);
-
-        for _ in 0..2 {
-            let base =
-                resolve_federation_base_url_with("example.com", false, &cache, &well_known_url)
-                    .await;
-            assert_eq!(base, "https://example.com:8448");
-        }
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "expected the fallback to be cached"
-        );
-    }
-
-    /// Transport errors are not cached; the next resolution retries.
-    #[tokio::test]
-    async fn test_resolve_federation_base_url_transport_error_not_cached() {
-        let (server, _hits) = spawn_counting_well_known_server(http::StatusCode::OK, "{}").await;
-        let well_known_url = format!("{}/.well-known/matrix/server", server.url);
-        drop(server); // provoke connection errors
-
-        let cache: TtlCache<String> = TtlCache::new();
-        let base =
-            resolve_federation_base_url_with("example.com", false, &cache, &well_known_url).await;
-        assert_eq!(base, "https://example.com:8448");
-        assert_eq!(
-            cache.get("example.com"),
-            None,
-            "transport errors must not be cached"
-        );
-    }
-
-    /// An explicit port bypasses well-known resolution and the cache.
-    #[tokio::test]
-    async fn test_resolve_federation_base_url_explicit_port() {
-        let cache: TtlCache<String> = TtlCache::new();
-        let base = resolve_federation_base_url_with(
-            "example.com:8449",
-            false,
-            &cache,
-            "http://127.0.0.1:1/.well-known/matrix/server",
-        )
-        .await;
-        assert_eq!(base, "https://example.com:8449");
+    async fn test_exchange_openid_userinfo_unconfigured() {
+        RealDeps::default()
+            .exchange_openid_userinfo(&OpenIdTokenType {
+                access_token: "token".into(),
+                matrix_server_name: "example.com".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("expected an error");
     }
 
     // ── execute_delayed_event_action ──────────────────────────────────────────
 
     async fn exec(url: &str, delay_id: &str, action: DelayEventAction) -> Result<u16, ActionError> {
-        exec_with_auth(url, delay_id, action, "", "").await
+        exec_with_auth(url, delay_id, action, "as_token", "@user:example.com").await
     }
 
     async fn exec_with_auth(
@@ -1861,8 +2010,7 @@ mod tests {
         as_token: &str,
         user_id: &str,
     ) -> Result<u16, ActionError> {
-        let identity = (!as_token.is_empty() && !user_id.is_empty())
-            .then_some(AppServiceIdentity { as_token, user_id });
+        let identity = AppServiceIdentity { as_token, user_id };
         RealDeps::default()
             .execute_delayed_event_action(&CsApiUrl(url.to_owned()), delay_id, action, identity)
             .await
@@ -2590,7 +2738,7 @@ mod tests {
         (spawn_http_server(router).await, captured)
     }
 
-    /// `as_token` and `user_id` are passed through on the request when they are set.
+    /// `as_token` and `user_id` are passed through on the request.
     #[tokio::test]
     async fn test_execute_delayed_event_action_identity_assertion() {
         let (server, captured) = spawn_capturing_server().await;
@@ -2612,21 +2760,6 @@ mod tests {
             Some("Bearer the-as-token".to_owned())
         );
         assert_eq!(captured.user_id, Some("@alice:example.com".to_owned()));
-    }
-
-    /// When `as_token` is empty, no Authorization header or `user_id` query parameter is sent.
-    #[tokio::test]
-    async fn test_execute_delayed_event_action_no_auth_when_as_token_empty() {
-        let (server, captured) = spawn_capturing_server().await;
-
-        let status = exec(&server.url, "id", DelayEventAction::Restart)
-            .await
-            .expect("unexpected error");
-        assert_eq!(status, 200);
-
-        let captured = captured.lock().unwrap().take().expect("no request seen");
-        assert_eq!(captured.authorization, None);
-        assert_eq!(captured.user_id, None);
     }
 
     // ── is_joined ────────────────────────────────────────────────────────────
@@ -2977,16 +3110,15 @@ mod tests {
         *server_name.lock().unwrap() = matrix_server_name.clone();
 
         // skip_verify_tls is required for the self-signed test server.
-        let info = RealDeps {
-            skip_verify_tls: true,
-        }
-        .exchange_openid_userinfo(&OpenIdTokenType {
-            access_token: ACCESS_TOKEN.into(),
-            matrix_server_name: matrix_server_name.clone(),
-            ..Default::default()
-        })
-        .await
-        .expect("unexpected error");
+        let info = RealDeps::new(true)
+            .expect("failed to build deps")
+            .exchange_openid_userinfo(&OpenIdTokenType {
+                access_token: ACCESS_TOKEN.into(),
+                matrix_server_name: matrix_server_name.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("unexpected error");
         assert_eq!(info.sub, format!("@alice:{matrix_server_name}"));
     }
 
@@ -3383,6 +3515,7 @@ mod tests {
         // With skip_verify_tls, the call must succeed.
         let client = RealDeps {
             skip_verify_tls: true,
+            ..Default::default()
         }
         .new_room_service_client(&lk_url, "devkey", "secret");
         let info = client
@@ -3465,6 +3598,213 @@ mod tests {
         assert!(
             result.is_err(),
             "expected transport/server error, got {result:?}"
+        );
+    }
+
+    // ── request_get_token_via_federation ─────────────────────────────────────
+
+    /// A homeserver stub serving the MSC4512 /fed_proxy endpoint.
+    struct FedProxyServer {
+        server: TestHttpServer,
+        /// The relayed S-S paths, in request order.
+        paths: Arc<Mutex<Vec<String>>>,
+        /// The relayed S-S request bodies, in request order.
+        bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl FedProxyServer {
+        /// The `slot_id` of each relayed request body, in request order.
+        fn slot_ids(&self) -> Vec<String> {
+            self.bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|body| body["slot_id"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        }
+    }
+
+    /// Spawn a homeserver stub serving the MSC4512 /fed_proxy endpoint. `respond`
+    /// maps the relayed S-S path to the destination's (status, content).
+    async fn spawn_fed_proxy_server(
+        respond: impl Fn(&str) -> (u16, serde_json::Value) + Clone + Send + Sync + 'static,
+    ) -> FedProxyServer {
+        let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_clone = paths.clone();
+        let bodies_clone = bodies.clone();
+        let router = Router::new().route(
+            "/_matrix/client/unstable/io.element.msc4512/appservice/fed_proxy",
+            any(move |axum::Json(mut body): axum::Json<serde_json::Value>| {
+                let paths = paths_clone.clone();
+                let bodies = bodies_clone.clone();
+                let respond = respond.clone();
+                async move {
+                    let path = body["path"].as_str().unwrap_or_default().to_owned();
+                    let (status, content) = respond(&path);
+                    paths.lock().unwrap().push(path);
+                    bodies.lock().unwrap().push(body["body"].take());
+                    axum::Json(serde_json::json!({ "status": status, "content": content }))
+                }
+            }),
+        );
+        let server = spawn_http_server(router).await;
+        FedProxyServer {
+            server,
+            paths,
+            bodies,
+        }
+    }
+
+    async fn request_get_token_via(
+        fed_proxy: &FedProxyServer,
+        slot_id: &str,
+    ) -> Result<GetTokenSsResponse, FederationTokenError> {
+        RealDeps::default()
+            .request_get_token_via_federation(
+                &CsApiUrl(fed_proxy.server.url.clone()),
+                "as_token",
+                "@alice:example.com",
+                &GetTokenCsRequest {
+                    server_name: "remote.example.org".into(),
+                    url: "wss://livekit.remote.example.org".into(),
+                    room_id: "!room:example.com".into(),
+                    slot_id: slot_id.into(),
+                    member_id: "member".into(),
+                },
+            )
+            .await
+    }
+
+    /// The stable S-S endpoint is tried first and the unstable one is left
+    /// alone when the destination recognises it. The S-S body carries the
+    /// C-S request's fields plus the user ID, with the slot ID exactly as the
+    /// client sent it.
+    #[tokio::test]
+    async fn test_request_get_token_via_federation_uses_stable_endpoint() {
+        for slot_id in [M_CALL_ROOM_SLOT_ID, M_CALL_ROOM_SLOT_ID_UNSTABLE] {
+            let fed_proxy =
+                spawn_fed_proxy_server(|_| (200, serde_json::json!({ "jwt": "remote-jwt" }))).await;
+
+            let resp = request_get_token_via(&fed_proxy, slot_id)
+                .await
+                .expect("unexpected error");
+            assert_eq!(resp.jwt, "remote-jwt", "{slot_id}");
+            assert_eq!(
+                *fed_proxy.paths.lock().unwrap(),
+                vec![GET_TOKEN_SS_PATH.to_owned()],
+                "{slot_id}"
+            );
+            assert_eq!(
+                *fed_proxy.bodies.lock().unwrap(),
+                vec![serde_json::json!({
+                    "user_id": "@alice:example.com",
+                    "url": "wss://livekit.remote.example.org",
+                    "room_id": "!room:example.com",
+                    "slot_id": slot_id,
+                    "member_id": "member",
+                })],
+                "{slot_id}"
+            );
+        }
+    }
+
+    /// A destination that doesn't recognise the stable S-S endpoint is retried
+    /// on the unstable one, with the slot ID of room-wide `m.call`
+    /// applications in its unstable form.
+    #[tokio::test]
+    async fn test_request_get_token_via_federation_falls_back_to_unstable_endpoint() {
+        for content in [
+            serde_json::json!({ "errcode": "M_UNRECOGNIZED" }),
+            serde_json::Value::Null,
+        ] {
+            let fed_proxy = spawn_fed_proxy_server({
+                let content = content.clone();
+                move |path| {
+                    if path == GET_TOKEN_SS_PATH {
+                        (404, content.clone())
+                    } else {
+                        (200, serde_json::json!({ "jwt": "remote-jwt" }))
+                    }
+                }
+            })
+            .await;
+
+            let resp = request_get_token_via(&fed_proxy, M_CALL_ROOM_SLOT_ID)
+                .await
+                .unwrap_or_else(|e| panic!("{content}: unexpected error: {e}"));
+            assert_eq!(resp.jwt, "remote-jwt", "{content}");
+            assert_eq!(
+                *fed_proxy.paths.lock().unwrap(),
+                vec![
+                    GET_TOKEN_SS_PATH.to_owned(),
+                    GET_TOKEN_SS_UNSTABLE_PATH.to_owned()
+                ],
+                "{content}"
+            );
+            assert_eq!(
+                fed_proxy.slot_ids(),
+                vec![
+                    // The stable request carries the slot ID as passed in.
+                    M_CALL_ROOM_SLOT_ID.to_owned(),
+                    // The fallback carries the unstable spelling.
+                    M_CALL_ROOM_SLOT_ID_UNSTABLE.to_owned()
+                ],
+                "{content}"
+            );
+        }
+    }
+
+    /// The unstable slot ID of room-wide `m.call` applications and slots
+    /// other than the room-wide `m.call` one are relayed unchanged on both
+    /// attempts.
+    #[tokio::test]
+    async fn test_request_get_token_via_federation_relays_other_slot_ids_unchanged() {
+        for slot_id in [M_CALL_ROOM_SLOT_ID_UNSTABLE, "m.call#standup"] {
+            let fed_proxy = spawn_fed_proxy_server(|path| {
+                if path == GET_TOKEN_SS_PATH {
+                    (404, serde_json::json!({ "errcode": "M_UNRECOGNIZED" }))
+                } else {
+                    (200, serde_json::json!({ "jwt": "remote-jwt" }))
+                }
+            })
+            .await;
+
+            request_get_token_via(&fed_proxy, slot_id)
+                .await
+                .expect("unexpected error");
+            assert_eq!(
+                fed_proxy.slot_ids(),
+                vec![slot_id.to_owned(), slot_id.to_owned()],
+                "{slot_id}"
+            );
+        }
+    }
+
+    /// Errors other than an unrecognised endpoint are not retried.
+    #[tokio::test]
+    async fn test_request_get_token_via_federation_no_fallback_on_other_errors() {
+        let fed_proxy = spawn_fed_proxy_server(|_| {
+            (
+                403,
+                serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "not joined" }),
+            )
+        })
+        .await;
+
+        let err = request_get_token_via(&fed_proxy, M_CALL_ROOM_SLOT_ID)
+            .await
+            .expect_err("expected the destination error to surface");
+        match err {
+            FederationTokenError::Destination { status, errcode } => {
+                assert_eq!(status, 403);
+                assert_eq!(errcode, "M_FORBIDDEN");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(
+            *fed_proxy.paths.lock().unwrap(),
+            vec![GET_TOKEN_SS_PATH.to_owned()]
         );
     }
 }

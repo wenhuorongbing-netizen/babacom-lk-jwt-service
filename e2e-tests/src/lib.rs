@@ -25,6 +25,13 @@ pub const STACK_RUNNING_ENV: &str = "LK_JWT_E2E_STACK_RUNNING";
 /// (in docker/app-service-a.yaml and docker/app-service-b.yaml).
 pub const APPSERVICE_ID: &str = "lk-jwt-service";
 
+/// The stable slot ID of room-wide `m.call` application instances.
+pub const M_CALL_ROOM_SLOT_ID: &str = "m.call#room";
+
+/// The unstable slot ID of room-wide `m.call` application instances used by
+/// earlier implementations of MSC4196.
+pub const M_CALL_ROOM_SLOT_ID_UNSTABLE: &str = "m.call#ROOM";
+
 // ── Stack A ──────────────────────────────────────────────────────────────────
 
 /// Stack A's Synapse client-server API, published to the host.
@@ -33,6 +40,11 @@ pub const SYNAPSE_A_CS_API_URL: &str = "http://127.0.0.1:18008";
 /// The server name stack A's Synapse is configured with in
 /// docker/homeserver-a.yaml.
 pub const SYNAPSE_A_SERVER_NAME: &str = "synapse-a.e2e.test";
+
+/// The as_token stack A's service is registered with in
+/// docker/app-service-a.yaml. Lets tests make C-S requests as any user the
+/// service could assert the identity of, the same way the service does.
+pub const APPSERVICE_A_AS_TOKEN: &str = "e2e_as_token_a";
 
 /// Stack A's service under test, published to the host.
 pub const AUTH_SERVICE_A_URL: &str = "http://127.0.0.1:18080";
@@ -160,13 +172,74 @@ pub async fn register_user(cs_api_url: &str, name: &str, password: &str) -> Matr
     }
 }
 
+/// Registers a new guest user against the homeserver behind `cs_api_url`.
+pub async fn register_guest(cs_api_url: &str) -> MatrixUser {
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{cs_api_url}/_matrix/client/v3/register?kind=guest"
+        ))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("guest registration request failed");
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .expect("guest registration response was not JSON");
+    assert!(
+        status.is_success(),
+        "guest registration failed: {status}: {body}"
+    );
+
+    MatrixUser {
+        user_id: body["user_id"]
+            .as_str()
+            .expect("guest registration response is missing `user_id`")
+            .to_owned(),
+        access_token: body["access_token"]
+            .as_str()
+            .expect("guest registration response is missing `access_token`")
+            .to_owned(),
+    }
+}
+
 /// Creates a room as the given user against the homeserver behind
 /// `cs_api_url` and returns its room ID.
 pub async fn create_and_join_room(cs_api_url: &str, user: &MatrixUser) -> String {
+    create_room(
+        cs_api_url,
+        user,
+        serde_json::json!({"preset": "public_chat"}),
+    )
+    .await
+}
+
+/// Like [`create_and_join_room`], but also lets guests join the room. The
+/// `public_chat` preset forbids guest access, so it's explicitly granted.
+pub async fn create_and_join_room_with_guest_access(cs_api_url: &str, user: &MatrixUser) -> String {
+    create_room(
+        cs_api_url,
+        user,
+        serde_json::json!({
+            "preset": "public_chat",
+            "initial_state": [{
+                "type": "m.room.guest_access",
+                "state_key": "",
+                "content": {"guest_access": "can_join"},
+            }],
+        }),
+    )
+    .await
+}
+
+/// Creates a room with the given `createRoom` request body as the given user
+/// against the homeserver behind `cs_api_url` and returns its room ID.
+async fn create_room(cs_api_url: &str, user: &MatrixUser, body: serde_json::Value) -> String {
     let resp = reqwest::Client::new()
         .post(format!("{cs_api_url}/_matrix/client/v3/createRoom"))
         .bearer_auth(&user.access_token)
-        .json(&serde_json::json!({"preset": "public_chat"}))
+        .json(&body)
         .send()
         .await
         .expect("createRoom request failed");
@@ -208,7 +281,7 @@ pub async fn join_room_via(
 }
 
 /// Requests an OpenID token for `user` from the homeserver behind
-/// `cs_api_url`, as a client does before calling the service's standalone
+/// `cs_api_url`, as a client does before calling the service's legacy
 /// endpoints. Returned as the JSON object those endpoints expect under
 /// `openid_token`.
 pub async fn request_openid_token(cs_api_url: &str, user: &MatrixUser) -> serde_json::Value {
@@ -268,22 +341,36 @@ pub async fn verify_livekit_token_is_usable(sfu_addr: &str, access_token: &str) 
 /// The connection is kept alive by a background task that drains incoming
 /// signalling messages and sends the protocol-level pings the SFU expects.
 pub struct LiveKitParticipant {
+    /// What the SFU told us about the room on admission.
+    pub join_info: LiveKitJoinInfo,
     /// Signals the background task to leave the room. Taken by
     /// [`LiveKitParticipant::disconnect`].
     leave_tx: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
 
+/// The relevant parts of the SFU's JoinResponse.
+#[derive(Debug, Clone)]
+pub struct LiveKitJoinInfo {
+    /// The LiveKit room name.
+    pub room_name: String,
+    /// Our own LiveKit participant identity.
+    pub identity: String,
+    /// The identities of the participants already in the room when we joined.
+    pub other_participant_identities: Vec<String>,
+}
+
 /// Connects to the SFU at `sfu_addr` with the given access token and waits
 /// for the JoinResponse — the point at which the SFU has admitted the
 /// participant — returning the still-open signalling socket alongside the
-/// ping interval it carried.
+/// ping interval it carried and what it said about the room.
 async fn connect_and_join(
     sfu_addr: &str,
     access_token: &str,
 ) -> (
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     Duration,
+    LiveKitJoinInfo,
 ) {
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
@@ -298,7 +385,7 @@ async fn connect_and_join(
         .unwrap_or_else(|e| panic!("failed to connect to the LiveKit SFU: {e}"));
 
     let read_deadline = Duration::from_secs(10);
-    let ping_interval = loop {
+    let (ping_interval, join_info) = loop {
         let msg = tokio::time::timeout(read_deadline, socket.next())
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for a JoinResponse from the SFU"))
@@ -316,15 +403,29 @@ async fn connect_and_join(
         let response = <livekit_protocol::SignalResponse as prost::Message>::decode(&bytes[..])
             .unwrap_or_else(|e| panic!("failed to decode SignalResponse: {e}"));
         if let Some(livekit_protocol::signal_response::Message::Join(join)) = response.message {
-            assert!(
-                join.room.is_some(),
-                "expected the JoinResponse to carry room info"
+            let room = join
+                .room
+                .expect("expected the JoinResponse to carry room info");
+            let participant = join
+                .participant
+                .expect("expected the JoinResponse to carry our participant info");
+            let join_info = LiveKitJoinInfo {
+                room_name: room.name,
+                identity: participant.identity,
+                other_participant_identities: join
+                    .other_participants
+                    .into_iter()
+                    .map(|p| p.identity)
+                    .collect(),
+            };
+            break (
+                Duration::from_secs(join.ping_interval.max(1) as u64),
+                join_info,
             );
-            break Duration::from_secs(join.ping_interval.max(1) as u64);
         }
     };
 
-    (socket, ping_interval)
+    (socket, ping_interval, join_info)
 }
 
 impl LiveKitParticipant {
@@ -334,7 +435,7 @@ impl LiveKitParticipant {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::Message;
 
-        let (mut socket, ping_interval) = connect_and_join(sfu_addr, access_token).await;
+        let (mut socket, ping_interval, join_info) = connect_and_join(sfu_addr, access_token).await;
 
         let (leave_tx, mut leave_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -388,6 +489,7 @@ impl LiveKitParticipant {
         });
 
         LiveKitParticipant {
+            join_info,
             leave_tx: Some(leave_tx),
             task,
         }
@@ -422,7 +524,7 @@ pub async fn attempt_publish_track(sfu_addr: &str, access_token: &str) -> bool {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (mut socket, _) = connect_and_join(sfu_addr, access_token).await;
+    let (mut socket, _, _) = connect_and_join(sfu_addr, access_token).await;
 
     let cid = format!("e2e-track-{}", uuid::Uuid::new_v4());
     let add_track = livekit_protocol::SignalRequest {
@@ -485,7 +587,7 @@ pub async fn get_livekit_token(
 ) -> String {
     let resp = reqwest::Client::new()
         .post(format!(
-            "{cs_api_url}/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token"
+            "{cs_api_url}/_matrix/client/v1/rtc/livekit/get_token"
         ))
         .bearer_auth(&user.access_token)
         .json(&serde_json::json!({
