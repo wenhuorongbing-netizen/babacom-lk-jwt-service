@@ -1594,24 +1594,24 @@ enum ShareAction {
 }
 
 /// Set on a busy claim's error body: whether the requester may take over.
-const CAN_TAKE_OVER_FIELD: &str = "io.babacom.can_take_over";
+const CAN_TAKE_OVER_FIELD: &str = "com.babacom.can_take_over";
 
 fn matrix_error_for_share(error: ShareError) -> MatrixErrorResponse {
     let (status, errcode, message) = match error {
         ShareError::Busy => (
             409,
-            "IO.BABACOM.SHARE_BUSY",
+            "COM.BABACOM.SHARE_BUSY",
             "Another participant holds the screen share",
         ),
         ShareError::Unknown => (
             409,
-            "IO.BABACOM.SHARE_UNKNOWN",
+            "COM.BABACOM.SHARE_UNKNOWN",
             "Screen-share state is unknown",
         ),
-        ShareError::NotInCall => (409, "IO.BABACOM.NOT_IN_CALL", "Join the call first"),
+        ShareError::NotInCall => (409, "COM.BABACOM.NOT_IN_CALL", "Join the call first"),
         ShareError::SfuUnavailable => (
             503,
-            "IO.BABACOM.SFU_UNAVAILABLE",
+            "COM.BABACOM.SFU_UNAVAILABLE",
             "Unable to verify or update screen-share permissions on the SFU",
         ),
         ShareError::Forbidden => (
@@ -1621,7 +1621,7 @@ fn matrix_error_for_share(error: ShareError) -> MatrixErrorResponse {
         ),
         ShareError::Stale => (
             409,
-            "IO.BABACOM.SHARE_STALE",
+            "COM.BABACOM.SHARE_STALE",
             "This share attempt has already ended or been replaced",
         ),
     };
@@ -1719,7 +1719,7 @@ async fn handle_share(handler: &Handler, req: Request, action: ShareAction) -> R
             Ok(false) => {
                 return apply_cors_json(matrix_error_response(
                     403,
-                    "IO.BABACOM.TAKEOVER_FORBIDDEN",
+                    "COM.BABACOM.TAKEOVER_FORBIDDEN",
                     "Only room admins can take over a screen share",
                 ));
             }

@@ -622,7 +622,7 @@ impl ShareArbiter {
 /// The power-level event key a room can set to choose who may take over a
 /// screen share. Without it, the level needed to change power levels applies,
 /// i.e. room admins.
-pub(crate) const TAKEOVER_EVENT: &str = "io.babacom.screen_share.takeover";
+pub(crate) const TAKEOVER_EVENT: &str = "com.babacom.screen_share.takeover";
 
 /// Whether `user_id` may take over another member's screen share, judged from
 /// the room's current state events (as returned by `/rooms/{roomId}/state`).
@@ -1314,7 +1314,7 @@ mod tests {
             Some(serde_json::json!({
                 "users": { "@mod:example.org": 50 },
                 "users_default": 0,
-                "events": { "m.room.power_levels": 100, "io.babacom.screen_share.takeover": 50 },
+                "events": { "m.room.power_levels": 100, "com.babacom.screen_share.takeover": 50 },
             })),
         );
         assert!(may_take_over_share(&state, "@mod:example.org"));
